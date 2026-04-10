@@ -1,0 +1,124 @@
+{
+  "projectType": "ai-ml",
+  "projectName": "NVIDIA Warp",
+  "projectDescription": "A Python framework that JIT-compiles Python functions to GPU-accelerated kernel code for simulation, robotics, and differentiable machine learning pipelines.",
+  "theme": "aspen",
+  "primaryColor": "#76B900",
+  "lightColor": "#A8D840",
+  "darkColor": "#4A7A00",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/kernels-and-functions",
+              "concepts/arrays-and-types",
+              "concepts/devices",
+              "concepts/differentiability"
+            ]
+          },
+          {
+            "group": "Advanced Topics",
+            "pages": [
+              "advanced/generics",
+              "advanced/tiles",
+              "advanced/concurrency",
+              "advanced/profiling-debugging"
+            ]
+          },
+          {
+            "group": "Interoperability",
+            "pages": [
+              "interop/pytorch-jax",
+              "interop/numpy-cupy",
+              "interop/sparse-fem"
+            ]
+          },
+          {
+            "group": "Reference",
+            "pages": [
+              "reference/configuration",
+              "reference/limitations",
+              "reference/faq",
+              "reference/changelog"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/warp",
+              "api/types",
+              "api/builtins"
+            ]
+          },
+          {
+            "group": "Domain Modules",
+            "pages": [
+              "api/fem",
+              "api/sparse",
+              "api/render",
+              "api/optim"
+            ]
+          },
+          {
+            "group": "Framework Integrations",
+            "pages": [
+              "api/autograd",
+              "api/jax"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "JIT compilation of Python functions to CPU/GPU kernel code",
+    "Automatic differentiation (autodiff) via Tape for ML pipelines",
+    "Rich built-in types: scalars, vectors, matrices, quaternions, transforms",
+    "Spatial acceleration structures: BVH, HashGrid, Volume (NanoVDB)",
+    "Finite Element Method (FEM) module for physics simulation",
+    "Tiled programming model for shared-memory GPU optimizations",
+    "PyTorch, JAX, and Paddle interoperability",
+    "Sparse linear algebra and iterative solvers",
+    "Generic/template kernels for type-parametric code reuse",
+    "CUDA graph capture support for low-overhead repeated launches"
+  ],
+  "publicApiSurface": [
+    "wp.kernel — decorator to define a GPU/CPU kernel",
+    "wp.func — decorator to define a device function",
+    "wp.launch() — launch a kernel on a device",
+    "wp.launch_tiled() — launch a tiled kernel with shared memory",
+    "wp.array — multi-dimensional GPU/CPU array type",
+    "wp.Tape — automatic differentiation tape for backward passes",
+    "wp.struct — decorator to define a custom struct type",
+    "wp.init() — initialize the Warp runtime",
+    "wp.zeros() / wp.ones() / wp.empty() — array constructors",
+    "wp.from_ptr() — create array from raw pointer",
+    "wp.Mesh, wp.BVH, wp.HashGrid, wp.Volume — spatial data structures",
+    "wp.fem — finite element method module",
+    "wp.sparse — sparse matrix module (BSR/CSR)",
+    "wp.render — visualization/rendering utilities",
+    "wp.optim — optimization algorithms (SGD, Adam)",
+    "wp.jax — JAX interop utilities",
+    "wp.torch — PyTorch interop utilities",
+    "wp.Stream, wp.ScopedStream — CUDA stream management",
+    "wp.ScopedDevice — context manager for device selection",
+    "wp.constant — compile-time constant definition"
+  ]
+}

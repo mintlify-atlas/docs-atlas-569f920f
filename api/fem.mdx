@@ -1,0 +1,596 @@
+---
+title: "warp.fem: Finite Element Method Module"
+description: "API reference for warp.fem, NVIDIA Warp's GPU-accelerated FEM toolkit for solving PDEs using Galerkin methods on grids, meshes, and NanoVDB volumes."
+---
+
+The `warp.fem` module in NVIDIA Warp provides a comprehensive toolkit for solving physical systems described as partial differential equations (PDEs). It supports diffusion, convection, fluid flow, and elasticity problems using finite-element-based Galerkin methods, and lets you quickly experiment with various FEM formulations and discretization schemes on the GPU.
+
+<Note>
+  `warp.fem` must be explicitly imported: `import warp.fem as fem`
+</Note>
+
+## Basic workflow
+
+The typical steps for solving a linearized PDE are:
+
+1. Define a **geometry** (grid, mesh, or NanoVDB volume).
+2. Define one or more **function spaces** by equipping geometry elements with shape functions.
+3. Define an **integration domain** such as `Cells` or `BoundarySides`.
+4. **Integrate linear forms** (right-hand side) using `make_test` + `integrate`.
+5. **Integrate bilinear forms** (system matrix) using `make_trial` + `integrate`.
+6. Solve the resulting sparse linear system with a solver from `warp.optim.linear`.
+
+```python
+import warp as wp
+import warp.fem as fem
+from warp.fem.utils import array_axpy
+from warp.optim.linear import cg
+
+@fem.integrand
+def linear_form(s: fem.Sample, domain: fem.Domain, v: fem.Field):
+    x = domain(s)
+    return v(s) * wp.max(0.0, 1.0 - wp.length(x))
+
+@fem.integrand
+def diffusion_form(s: fem.Sample, u: fem.Field, v: fem.Field, nu: float):
+    return nu * wp.dot(fem.grad(u, s), fem.grad(v, s))
+
+# Define a 64x64 2D regular grid
+geo = fem.Grid2D(res=wp.vec2i(64, 64))
+
+# Create a scalar polynomial space of degree 2
+scalar_space = fem.make_polynomial_space(geo, degree=2)
+
+# Build the right-hand side
+domain = fem.Cells(geometry=geo)
+test = fem.make_test(space=scalar_space, domain=domain)
+rhs = fem.integrate(linear_form, fields={"v": test})
+
+# Build the stiffness matrix
+trial = fem.make_trial(space=scalar_space, domain=domain)
+matrix = fem.integrate(diffusion_form, fields={"u": trial, "v": test}, values={"nu": 1.0})
+
+# Solve with conjugate gradient
+x = wp.zeros_like(rhs)
+cg(matrix, b=rhs, x=x, maxiter=500, tol=1.0e-6)
+```
+
+---
+
+## Geometry types
+
+Geometry objects define the spatial domain over which integration takes place. All geometry classes inherit from `Geometry`.
+
+<Accordion title="Grid2D">
+
+A uniform 2D grid geometry.
+
+```python
+fem.Grid2D(
+    res: wp.vec2i,
+    bounds_lo: wp.vec2 = wp.vec2(0.0, 0.0),
+    bounds_hi: wp.vec2 = wp.vec2(1.0, 1.0),
+)
+```
+
+<ParamField path="res" type="wp.vec2i" required>
+  Number of cells along each axis as an integer 2-vector.
+</ParamField>
+<ParamField path="bounds_lo" type="wp.vec2">
+  Lower corner of the grid in world space. Defaults to the origin.
+</ParamField>
+<ParamField path="bounds_hi" type="wp.vec2">
+  Upper corner of the grid in world space. Defaults to `(1, 1)`.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="Grid3D">
+
+A uniform 3D grid geometry.
+
+```python
+fem.Grid3D(
+    res: wp.vec3i,
+    bounds_lo: wp.vec3 = wp.vec3(0.0, 0.0, 0.0),
+    bounds_hi: wp.vec3 = wp.vec3(1.0, 1.0, 1.0),
+)
+```
+
+<ParamField path="res" type="wp.vec3i" required>
+  Number of cells along each axis as an integer 3-vector.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="Trimesh2D">
+
+Unstructured 2D triangle mesh geometry.
+
+```python
+fem.Trimesh2D(
+    tri_vertex_indices: wp.array,
+    positions: wp.array,
+    build_bvh: bool = False,
+)
+```
+
+<ParamField path="tri_vertex_indices" type="wp.array(dtype=int, ndim=2)" required>
+  Array of shape `(n_triangles, 3)` containing vertex indices per triangle.
+</ParamField>
+<ParamField path="positions" type="wp.array(dtype=wp.vec2)" required>
+  Array of 2D vertex positions.
+</ParamField>
+<ParamField path="build_bvh" type="bool">
+  Whether to build a BVH for `lookup` operations. Required for non-grid geometries.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="Trimesh3D">
+
+Unstructured triangle surface mesh embedded in 3D space.
+
+```python
+fem.Trimesh3D(
+    tri_vertex_indices: wp.array,
+    positions: wp.array,
+    build_bvh: bool = False,
+)
+```
+
+</Accordion>
+
+<Accordion title="Tetmesh">
+
+Unstructured tetrahedral mesh for 3D volumetric FEM.
+
+```python
+fem.Tetmesh(
+    tet_vertex_indices: wp.array,
+    positions: wp.array,
+    build_bvh: bool = False,
+)
+```
+
+<ParamField path="tet_vertex_indices" type="wp.array(dtype=int, ndim=2)" required>
+  Array of shape `(n_tets, 4)` with vertex indices per tetrahedron.
+</ParamField>
+<ParamField path="positions" type="wp.array(dtype=wp.vec3)" required>
+  Array of 3D vertex positions.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="Quadmesh2D">
+
+Unstructured quadrilateral mesh in 2D.
+
+```python
+fem.Quadmesh2D(
+    quad_vertex_indices: wp.array,
+    positions: wp.array,
+    build_bvh: bool = False,
+)
+```
+
+</Accordion>
+
+<Accordion title="Hexmesh">
+
+Unstructured hexahedral (brick) mesh for 3D volumetric FEM.
+
+```python
+fem.Hexmesh(
+    hex_vertex_indices: wp.array,
+    positions: wp.array,
+    build_bvh: bool = False,
+)
+```
+
+<ParamField path="hex_vertex_indices" type="wp.array(dtype=int, ndim=2)" required>
+  Array of shape `(n_hexes, 8)` with vertex indices per hexahedron.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="Nanogrid">
+
+Sparse grid geometry backed by a NanoVDB volume.
+
+```python
+fem.Nanogrid(grid: wp.Volume)
+```
+
+</Accordion>
+
+<Accordion title="AdaptiveNanogrid">
+
+Adaptive sparse grid with power-of-two voxel scales. Useful for multi-resolution methods.
+
+```python
+fem.AdaptiveNanogrid(grids: list[wp.Volume])
+```
+
+</Accordion>
+
+---
+
+## Function spaces
+
+Function spaces assign shape functions to geometry elements, defining where and how degrees of freedom are stored.
+
+<Accordion title="make_polynomial_space()">
+
+Create a Lagrange (or Serendipity) polynomial function space on a geometry.
+
+```python
+fem.make_polynomial_space(
+    geo: Geometry,
+    *,
+    degree: int = 1,
+    dtype: type = float,
+    element_basis: ElementBasis = None,
+    discontinuous: bool = False,
+    family: Polynomial = None,
+    device: wp.DeviceLike = None,
+) -> FunctionSpace
+```
+
+<ParamField path="geo" type="Geometry" required>
+  The geometry on which to define the function space.
+</ParamField>
+<ParamField path="degree" type="int">
+  Polynomial degree. Supports `k ≤ 3` for Lagrange (`P_k`, `Q_k`), Serendipity (`S_k`), and B-spline shapes.
+</ParamField>
+<ParamField path="dtype" type="type">
+  Scalar type for DOF values (e.g. `float`, `wp.vec2`, `wp.vec3`).
+</ParamField>
+<ParamField path="discontinuous" type="bool">
+  If `True`, creates a discontinuous Galerkin space with per-element DOFs.
+</ParamField>
+
+<ResponseField name="return" type="FunctionSpace">
+  A function space object that can be passed to `make_test`, `make_trial`, or `make_discrete_field`.
+</ResponseField>
+
+```python
+# Scalar space of degree 2 on a 3D grid
+space = fem.make_polynomial_space(fem.Grid3D(res=wp.vec3i(32, 32, 32)), degree=2)
+
+# Vector-valued discontinuous space for mixed formulations
+vel_space = fem.make_polynomial_space(geo, degree=2, dtype=wp.vec2, discontinuous=True)
+```
+
+</Accordion>
+
+<Accordion title="make_collocated_function_space()">
+
+Create a collocated function space where DOFs coincide with geometry nodes or quadrature points.
+
+```python
+fem.make_collocated_function_space(
+    quadrature: Quadrature,
+    dtype: type = float,
+    dtype_mapper: DofMapper = None,
+) -> BasisSpace
+```
+
+<ParamField path="quadrature" type="Quadrature" required>
+  The quadrature rule that defines the DOF positions.
+</ParamField>
+<ParamField path="dtype" type="type">
+  Scalar type for DOF values.
+</ParamField>
+
+</Accordion>
+
+---
+
+## Integration domains
+
+Domains specify which part of the geometry to integrate over.
+
+| Class | Description |
+|---|---|
+| `fem.Cells(geometry)` | Interior cells of a geometry |
+| `fem.BoundarySides(geometry)` | Exterior boundary sides |
+| `fem.FrontierSides(space_partition)` | Frontier sides between partitions |
+| `fem.Sides(geometry)` | All sides (interior and boundary) |
+| `fem.Subdomain(domain, element_mask)` | Subset of elements from a domain |
+
+---
+
+## Integrands
+
+The `@fem.integrand` decorator marks a function as an FEM integrand. Integrands run like Warp kernels and accept special parameter types.
+
+```python
+@fem.integrand
+def my_form(s: fem.Sample, domain: fem.Domain, u: fem.Field, v: fem.Field, nu: float):
+    return nu * wp.dot(fem.grad(u, s), fem.grad(v, s))
+```
+
+**Special parameter types inside integrands:**
+
+| Type | Role |
+|---|---|
+| `fem.Sample` | Current integration sample (element index + local coordinates) |
+| `fem.Domain` | Abstract integration domain; calling `domain(s)` returns world position |
+| `fem.Field` | Abstract field; calling `u(s)` evaluates the field at sample `s` |
+
+---
+
+## Integration functions
+
+<Accordion title="integrate()">
+
+Integrate a linear or bilinear form over a domain to build system vectors or matrices.
+
+```python
+fem.integrate(
+    integrand: Integrand,
+    domain: GeometryDomain = None,
+    quadrature: Quadrature = None,
+    fields: dict = {},
+    values: dict = {},
+    output_dtype: type = None,
+    output: wp.array | BsrMatrix = None,
+    device: wp.DeviceLike = None,
+    temporary_store: TemporaryStore = None,
+    assembly: str = "scattered",
+) -> wp.array | BsrMatrix
+```
+
+<ParamField path="integrand" type="Integrand" required>
+  The integrand function decorated with `@fem.integrand`.
+</ParamField>
+<ParamField path="domain" type="GeometryDomain">
+  The domain to integrate over. Inferred from the fields if not provided.
+</ParamField>
+<ParamField path="fields" type="dict">
+  Dictionary mapping field argument names to test/trial/discrete fields.
+</ParamField>
+<ParamField path="values" type="dict">
+  Dictionary mapping scalar/vector argument names to their values.
+</ParamField>
+<ParamField path="assembly" type="str">
+  Assembly mode: `"scattered"` (default) or `"nodal"` for projector assembly.
+</ParamField>
+
+<ResponseField name="return" type="wp.array or BsrMatrix">
+  A 1D array for linear forms (right-hand-side vector) or a `BsrMatrix` for bilinear forms (stiffness/mass matrix).
+</ResponseField>
+
+</Accordion>
+
+<Accordion title="interpolate()">
+
+Interpolate a field expression into a destination discrete field.
+
+```python
+fem.interpolate(
+    integrand: Integrand,
+    dest: DiscreteField | wp.array,
+    domain: GeometryDomain = None,
+    quadrature: Quadrature = None,
+    fields: dict = {},
+    values: dict = {},
+    device: wp.DeviceLike = None,
+    temporary_store: TemporaryStore = None,
+)
+```
+
+<ParamField path="integrand" type="Integrand" required>
+  Expression to interpolate; receives a `Sample` as its first argument.
+</ParamField>
+<ParamField path="dest" type="DiscreteField or wp.array" required>
+  Destination field or array to write interpolated values into.
+</ParamField>
+
+```python
+@fem.integrand
+def my_expr(s: fem.Sample, domain: fem.Domain) -> float:
+    x = domain(s)
+    return wp.sin(x[0]) * wp.cos(x[1])
+
+field = scalar_space.make_field()
+fem.interpolate(my_expr, dest=field)
+```
+
+</Accordion>
+
+---
+
+## Fields
+
+<Accordion title="DiscreteField">
+
+A field whose values are stored as a Warp array over the DOFs of a function space.
+
+```python
+# Create from a function space
+field = space.make_field(device="cuda")
+
+# Or use make_discrete_field
+field = fem.make_discrete_field(space, dtype=float)
+```
+
+**Key attributes:**
+
+| Attribute | Type | Description |
+|---|---|---|
+| `field.space` | `FunctionSpace` | The underlying function space |
+| `field.dof_values` | `wp.array` | Raw DOF values array |
+
+</Accordion>
+
+<Accordion title="GeometryField">
+
+A field derived directly from the geometry (e.g. position field). Use `make_deformed_geometry()` to construct high-order curved geometries from a displacement `GeometryField`.
+
+```python
+deformed_geo = displacement_field.make_deformed_geometry()
+```
+
+</Accordion>
+
+<Accordion title="UniformField">
+
+A constant field that returns the same value at every point.
+
+```python
+field = fem.UniformField(domain, value=wp.vec3(0.0, 0.0, -9.81))
+```
+
+</Accordion>
+
+<Accordion title="ImplicitField">
+
+A field defined by an arbitrary Python/Warp function expression rather than discrete DOFs.
+
+```python
+@fem.integrand
+def my_func(s: fem.Sample, domain: fem.Domain) -> float:
+    return wp.length(domain(s))
+
+field = fem.ImplicitField(domain=cells, values=my_func)
+```
+
+</Accordion>
+
+---
+
+## Quadrature rules
+
+| Class | Description |
+|---|---|
+| `fem.RegularQuadrature(order, domain)` | Gauss quadrature of given order automatically chosen per element type |
+| `fem.ExplicitQuadrature(domain, points, weights)` | User-supplied quadrature points and weights |
+| `fem.NodalQuadrature(domain, space)` | One quadrature point per DOF node |
+| `fem.PicQuadrature(domain, positions, measures)` | Particle-in-cell quadrature from arbitrary particle positions |
+
+---
+
+## Test and trial fields
+
+```python
+test  = fem.make_test(space=scalar_space, domain=domain)
+trial = fem.make_trial(space=scalar_space, domain=domain)
+```
+
+For mixed FEM, test and trial spaces can differ:
+
+```python
+# Mixed Taylor-Hood P2/P1 elements
+vel_space = fem.make_polynomial_space(geo, degree=2, dtype=wp.vec2)
+prs_space = fem.make_polynomial_space(geo, degree=1)
+
+vel_test  = fem.make_test(space=vel_space, domain=domain)
+prs_trial = fem.make_trial(space=prs_space, domain=domain)
+```
+
+---
+
+## Operators
+
+Use these functions inside `@fem.integrand` functions to act on fields.
+
+<Accordion title="Differential operators">
+
+| Operator | Signature | Description |
+|---|---|---|
+| `fem.grad(field, s)` | `(Field, Sample)` | Gradient of a scalar field |
+| `fem.div(field, s)` | `(Field, Sample)` | Divergence of a vector field |
+| `fem.curl(field, s)` | `(Field, Sample)` | Curl of a vector field |
+| `fem.D(field, s)` | `(Field, Sample)` | Symmetric gradient (strain tensor) |
+| `fem.deformation_gradient(field, s)` | `(Field, Sample)` | Full deformation gradient tensor |
+
+</Accordion>
+
+<Accordion title="Trace operators">
+
+| Operator | Description |
+|---|---|
+| `fem.jump(field, s)` | Jump of a field across interior sides |
+| `fem.average(field, s)` | Average of a field across interior sides |
+| `fem.grad_jump(field, s)` | Jump of the gradient across interior sides |
+| `fem.grad_average(field, s)` | Average of the gradient across interior sides |
+| `fem.normal(domain, s)` | Outward unit normal at a boundary side sample |
+
+</Accordion>
+
+<Accordion title="Geometry operators">
+
+| Operator | Description |
+|---|---|
+| `fem.position(domain, s)` | World-space position at a sample |
+| `fem.measure(domain, s)` | Jacobian determinant (area/volume element) |
+| `fem.element_index(s)` | Element index of a sample |
+| `fem.lookup(domain, pos)` | Locate an arbitrary world position as a `Sample` |
+
+</Accordion>
+
+---
+
+## Boundary conditions
+
+`warp.fem` supports Dirichlet boundary conditions via projection:
+
+```python
+# 1. Build boundary projector matrix
+boundary = fem.BoundarySides(geo)
+bd_test  = fem.make_test(space=scalar_space, domain=boundary)
+bd_trial = fem.make_trial(space=scalar_space, domain=boundary)
+bd_proj  = fem.integrate(projector_form, fields={"u": bd_trial, "v": bd_test}, assembly="nodal")
+
+# 2. Project system and RHS to enforce boundary values
+bc_value = wp.zeros(scalar_space.node_count(), dtype=float)
+fem.project_linear_system(matrix, rhs, bd_proj, bc_value)
+```
+
+| Function | Description |
+|---|---|
+| `fem.project_linear_system(A, b, P, x_bc)` | Project matrix and RHS simultaneously |
+| `fem.project_system_matrix(A, P)` | Project system matrix in-place |
+| `fem.project_system_rhs(b, P, x_bc)` | Project right-hand side in-place |
+| `fem.normalize_dirichlet_projector(P, diag_scaling)` | Normalize projector for numerical stability |
+
+---
+
+## Geometry partitions and space restrictions
+
+For distributed or subset-domain problems, partition and restrict using:
+
+```python
+geo_partition = fem.LinearGeometryPartition(geo, partition_index=0, num_partitions=4)
+space_partition = fem.make_space_partition(space=scalar_space, geo_partition=geo_partition)
+restriction = fem.make_space_restriction(space=scalar_space, space_partition=space_partition)
+```
+
+---
+
+## Memory management
+
+Avoid repeated allocations in tight loops with a `TemporaryStore`:
+
+```python
+store = fem.TemporaryStore()
+
+for step in range(1000):
+    rhs = fem.integrate(linear_form, fields={"v": test}, temporary_store=store)
+
+# Or set globally
+fem.set_default_temporary_store(store)
+```
+
+---
+
+## Constants
+
+| Constant | Description |
+|---|---|
+| `fem.NULL_ELEMENT_INDEX` | Sentinel value for an invalid element index |
+| `fem.NULL_NODE_INDEX` | Sentinel value for an invalid node index |
+| `fem.NULL_QP_INDEX` | Sentinel value for an invalid quadrature point index |
+| `fem.OUTSIDE` | Sentinel indicating a sample lies outside the geometry |

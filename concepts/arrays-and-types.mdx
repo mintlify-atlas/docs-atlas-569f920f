@@ -1,0 +1,368 @@
+---
+title: "Arrays, Scalars, Vectors, and Types in Warp"
+description: "NVIDIA Warp's full type system: 1D–4D arrays, 12 scalar types, vec2/3/4 and mat22/33/44 variants, quaternions, transforms, and spatial acceleration structures."
+keywords: ["warp", "array", "dtype", "vec3", "mat33", "quat", "transform", "scalar", "types", "constant", "wp.array", "wp.zeros"]
+---
+
+NVIDIA Warp provides a rich type system designed for GPU-accelerated simulation and machine learning. This page covers every category of built-in type — from simple scalars to 4D arrays and spatial acceleration structures — and shows how to create, transfer, and operate on data.
+
+## Arrays
+
+`wp.array` is the fundamental container in Warp. Arrays hold homogeneous elements of any Warp data type in either host (CPU) or device (GPU) memory, and support 1 through 4 dimensions.
+
+### Creating arrays
+
+<CodeGroup>
+
+```python Uninitialized
+import warp as wp
+
+# allocate uninitialized (values are undefined)
+v = wp.empty(shape=1024, dtype=wp.vec3, device="cuda:0")
+```
+
+```python Zero-initialized
+# all elements set to zero
+q = wp.zeros(shape=512, dtype=wp.quat, device="cuda:0")
+```
+
+```python Constant fill
+# all elements set to a specific value
+f = wp.full(shape=256, value=1.5, dtype=wp.float32, device="cuda:0")
+```
+
+```python From NumPy
+import numpy as np
+
+a = np.ones((10, 3), dtype=np.float32)
+# data is transferred to the specified device
+v = wp.from_numpy(a, dtype=wp.vec3, device="cuda:0")
+```
+
+```python From a Python list
+x = wp.array([1.0, 2.0, 3.0], dtype=wp.float32, device="cuda:0")
+```
+
+</CodeGroup>
+
+Convenience variants mirror NumPy's `_like` functions:
+
+```python _like helpers
+reference = wp.zeros(n, dtype=wp.float32, device="cuda:0")
+
+a = wp.zeros_like(reference)   # same shape, dtype, device; all zeros
+b = wp.ones_like(reference)    # same shape, dtype, device; all ones
+c = wp.empty_like(reference)   # same shape, dtype, device; uninitialized
+d = wp.full_like(reference, value=3.14)
+```
+
+### Multi-dimensional arrays
+
+Arrays up to four dimensions are supported. Use the typed aliases `wp.array2d`, `wp.array3d`, and `wp.array4d` in kernel signatures to make indexing intent clear:
+
+```python 3D array in a kernel
+@wp.kernel
+def make_field(field: wp.array3d[float], center: wp.vec3, radius: float):
+    i, j, k = wp.tid()
+    p = wp.vec3(float(i), float(j), float(k))
+    field[i, j, k] = wp.length(p - center) - radius
+
+field = wp.zeros((64, 64, 64), dtype=float, device="cuda:0")
+wp.launch(make_field, dim=(64, 64, 64), inputs=[field, wp.vec3(32.0, 32.0, 32.0), 16.0])
+```
+
+### Copying and cloning
+
+```python copy and clone
+src = wp.array([1.0, 2.0, 3.0], dtype=float, device="cuda:0")
+
+# wp.copy writes into an existing destination array
+dst = wp.zeros_like(src)
+wp.copy(dst, src)
+
+# wp.clone creates a new array with the same contents
+twin = wp.clone(src)
+```
+
+Both `wp.copy()` and `wp.clone()` are differentiable and participate in the tape computation graph.
+
+### Data transfer with NumPy
+
+```python Transferring data
+# read GPU array back to CPU as a NumPy array
+# implicitly synchronizes the device
+np_view = device_array.numpy()
+
+# CPU arrays return a zero-copy NumPy view
+cpu_array = wp.zeros(n, dtype=float, device="cpu")
+np_alias = cpu_array.numpy()   # no copy — shares memory
+```
+
+### Array arithmetic operators
+
+Common operators are overloaded, letting you express elementwise operations without explicit kernels:
+
+```python Array arithmetic
+a = wp.array(np.arange(10), dtype=wp.float32)
+b = wp.array(np.arange(10), dtype=wp.float32)
+
+c = 2.0 * a + b   # elementwise: 2a + b
+c *= 10.0          # in-place scale
+print(c)
+# [  0.  30.  60.  90. 120. 150. 180. 210. 240. 270.]
+```
+
+### Gradient tracking
+
+Set `requires_grad=True` to make an array participate in automatic differentiation:
+
+```python requires_grad
+positions = wp.zeros(n, dtype=wp.vec3, device="cuda:0", requires_grad=True)
+
+# after a backward pass, gradients are available on .grad
+print(positions.grad)
+```
+
+See [Automatic Differentiation](/concepts/differentiability) for a complete walkthrough.
+
+### Indexed arrays
+
+Warp supports indirect array indexing through `wp.array` with integer index arrays. This is useful for sparse operations, scatter, and gather patterns, and works transparently within kernels:
+
+```python Indexed access inside a kernel
+@wp.kernel
+def gather(src: wp.array[float], indices: wp.array[int], dst: wp.array[float]):
+    tid = wp.tid()
+    dst[tid] = src[indices[tid]]
+```
+
+---
+
+## Scalar types
+
+All kernel parameters must use Warp scalar types. The built-in scalars map directly to C++ primitive types:
+
+| Warp type      | C++ equivalent | Bits | Notes               |
+|----------------|----------------|------|---------------------|
+| `wp.int8`      | `int8_t`       | 8    | signed              |
+| `wp.uint8`     | `uint8_t`      | 8    | unsigned            |
+| `wp.int16`     | `int16_t`      | 16   | signed              |
+| `wp.uint16`    | `uint16_t`     | 16   | unsigned            |
+| `wp.int32`     | `int32_t`      | 32   | signed (alias: `int`) |
+| `wp.uint32`    | `uint32_t`     | 32   | unsigned            |
+| `wp.int64`     | `int64_t`      | 64   | signed              |
+| `wp.uint64`    | `uint64_t`     | 64   | unsigned            |
+| `wp.float16`   | `half`         | 16   | half precision      |
+| `wp.float32`   | `float`        | 32   | (alias: `float`)    |
+| `wp.float64`   | `double`       | 64   | double precision    |
+
+All built-in types have **value semantics**: `a = b` copies the value, not a reference.
+
+---
+
+## Vector types
+
+Warp provides fixed-length vector types that map directly to GPU register types. The canonical short forms (`vec2`, `vec3`, `vec4`) default to `float32`:
+
+```python Vector construction
+v2 = wp.vec2(1.0, 2.0)
+v3 = wp.vec3(1.0, 2.0, 3.0)
+v4 = wp.vec4(1.0, 2.0, 3.0, 4.0)
+```
+
+Typed variants follow the pattern `vec{N}{suffix}`:
+
+| Suffix | Element type  | Example       |
+|--------|---------------|---------------|
+| `h`    | `float16`     | `wp.vec3h`    |
+| `f`    | `float32`     | `wp.vec3f`    |
+| `d`    | `float64`     | `wp.vec3d`    |
+| `b`    | `int8`        | `wp.vec3b`    |
+| `ub`   | `uint8`       | `wp.vec3ub`   |
+| `s`    | `int16`       | `wp.vec3s`    |
+| `us`   | `uint16`      | `wp.vec3us`   |
+| `i`    | `int32`       | `wp.vec3i`    |
+| `ui`   | `uint32`      | `wp.vec3ui`   |
+| `l`    | `int64`       | `wp.vec3l`    |
+| `ul`   | `uint64`      | `wp.vec3ul`   |
+
+```python Vector operations in a kernel
+@wp.kernel
+def normalize_vecs(a: wp.array[wp.vec3], b: wp.array[wp.vec3]):
+    tid = wp.tid()
+    b[tid] = wp.normalize(a[tid])
+```
+
+---
+
+## Matrix types
+
+Matrix types follow the pattern `mat{R}{C}` for an R×C matrix. Square short forms (`mat22`, `mat33`, `mat44`) default to `float32`:
+
+```python Matrix construction
+m33 = wp.mat33(
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.0, 1.0,
+)
+```
+
+Typed variants follow the same suffix pattern as vectors:
+
+| Type       | Shape | Element type |
+|------------|-------|--------------|
+| `wp.mat22f` | 2×2  | `float32`    |
+| `wp.mat33f` | 3×3  | `float32`    |
+| `wp.mat44f` | 4×4  | `float32`    |
+| `wp.mat22d` | 2×2  | `float64`    |
+| `wp.mat33d` | 3×3  | `float64`    |
+| `wp.mat44d` | 4×4  | `float64`    |
+
+---
+
+## Quaternion types
+
+Quaternions represent 3D rotations as (i, j, k, w) four-component vectors. The default `wp.quat` uses `float32`:
+
+| Type        | Element type |
+|-------------|--------------|
+| `wp.quath`  | `float16`    |
+| `wp.quatf`  | `float32`    |
+| `wp.quatd`  | `float64`    |
+
+```python Quaternion usage
+@wp.kernel
+def rotate_points(
+    points: wp.array[wp.vec3],
+    q: wp.quat,
+    out: wp.array[wp.vec3],
+):
+    tid = wp.tid()
+    out[tid] = wp.quat_rotate(q, points[tid])
+```
+
+---
+
+## Transform types
+
+A transform encodes a rigid-body pose (translation + rotation) as a 7-component vector (3 position + 4 quaternion). The default `wp.transform` uses `float32`:
+
+| Type            | Element type |
+|-----------------|--------------|
+| `wp.transformh` | `float16`    |
+| `wp.transformf` | `float32`    |
+| `wp.transformd` | `float64`    |
+
+```python Transform construction
+t = wp.transform(
+    wp.vec3(1.0, 0.0, 0.0),        # translation
+    wp.quat_identity(),              # rotation (identity)
+)
+```
+
+---
+
+## Spatial vectors and matrices
+
+Spatial vectors and matrices are used in rigid-body dynamics to represent combined linear and angular quantities:
+
+| Type                | Shape | Element type | Typical use                    |
+|---------------------|-------|--------------|--------------------------------|
+| `wp.spatial_vectorf` | 6×1  | `float32`    | spatial velocity / force       |
+| `wp.spatial_vectord` | 6×1  | `float64`    | double-precision dynamics      |
+| `wp.spatial_matrixf` | 6×6  | `float32`    | spatial inertia / Jacobian     |
+| `wp.spatial_matrixd` | 6×6  | `float64`    | double-precision dynamics      |
+
+---
+
+## Compile-time constants with `wp.constant`
+
+`wp.constant` defines a value that is embedded directly into the generated kernel code at compile time. Constants are accessible inside kernels just like regular variables, but their value is fixed and cannot change between kernel compilations:
+
+```python Constants
+import warp as wp
+
+# define module-level constants
+GRAVITY = wp.constant(9.81)
+GRID_WIDTH = wp.constant(256)
+GRID_HEIGHT = wp.constant(128)
+PI = wp.constant(3.141592653589793)
+
+@wp.kernel
+def apply_gravity(vel: wp.array[wp.vec3]):
+    tid = wp.tid()
+    g = wp.vec3(0.0, -GRAVITY, 0.0)
+    vel[tid] = vel[tid] + g
+```
+
+<Note>
+Changing the value of a `wp.constant` after a kernel has been compiled triggers a recompilation of any kernel that references it.
+</Note>
+
+---
+
+## Spatial acceleration structures
+
+Warp provides three geometric acceleration structures for spatial queries. They are constructed from Python and passed into kernels as opaque handles.
+
+<Tabs>
+  <Tab title="Bvh">
+    `wp.Bvh` builds a bounding-volume hierarchy over a set of axis-aligned bounding boxes. Use it for fast ray–box and point–box nearest-neighbor queries.
+
+    ```python Bvh construction
+    lowers = wp.array(box_min_corners, dtype=wp.vec3, device="cuda:0")
+    uppers = wp.array(box_max_corners, dtype=wp.vec3, device="cuda:0")
+    bvh = wp.Bvh(lowers, uppers)
+    ```
+
+    Inside a kernel, query the BVH using `wp.bvh_query_ray()` or `wp.bvh_query_aabb()`.
+  </Tab>
+  <Tab title="Mesh">
+    `wp.Mesh` stores triangle geometry and supports ray–mesh intersection and closest-point queries.
+
+    ```python Mesh construction
+    points = wp.array(vertices, dtype=wp.vec3, device="cuda:0")
+    indices = wp.array(triangles.flatten(), dtype=int, device="cuda:0")
+    mesh = wp.Mesh(points=points, indices=indices)
+    ```
+
+    Query with `wp.mesh_query_ray()` or `wp.mesh_query_point()` inside a kernel.
+  </Tab>
+  <Tab title="HashGrid">
+    `wp.HashGrid` provides O(1) expected-time neighbor lookups for point clouds, useful for SPH and particle simulations.
+
+    ```python HashGrid construction
+    grid = wp.HashGrid(dim_x=128, dim_y=128, dim_z=128, device="cuda:0")
+    grid.build(points, radius)
+    ```
+
+    Query with `wp.hash_grid_query()` inside a kernel.
+  </Tab>
+  <Tab title="Volume">
+    `wp.Volume` wraps OpenVDB sparse volumes for lookup of signed-distance fields and density grids on the GPU.
+
+    ```python Volume from file
+    with open("scene.nvdb", "rb") as f:
+        data = f.read()
+    volume = wp.Volume.load_from_nvdb(memoryview(data), device="cuda:0")
+    ```
+
+    Sample values with `wp.volume_sample_f()`, `wp.volume_sample_v()`, or `wp.volume_sample_i()` inside kernels.
+  </Tab>
+</Tabs>
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Kernels and functions" icon="microchip" href="/concepts/kernels-and-functions">
+    Understand how @wp.kernel and @wp.func work together to define GPU computations.
+  </Card>
+  <Card title="Devices" icon="server" href="/concepts/devices">
+    Manage CPU and GPU devices, streams, and multi-GPU workflows.
+  </Card>
+  <Card title="Automatic differentiation" icon="arrows-split-up-and-left" href="/concepts/differentiability">
+    Enable gradient computation by setting requires_grad=True and using wp.Tape.
+  </Card>
+</CardGroup>

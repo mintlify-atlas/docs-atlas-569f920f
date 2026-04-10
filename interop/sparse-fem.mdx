@@ -1,0 +1,549 @@
+---
+title: "Sparse Solvers and FEM Module in Warp"
+description: "Use NVIDIA Warp's warp.sparse BSR/CSR matrix operations and warp.fem finite-element toolkit to assemble and solve PDE systems on the GPU."
+keywords: ["warp sparse", "warp fem", "BsrMatrix", "CsrMatrix", "bsr_zeros", "conjugate gradient", "make_polynomial_space", "integrate", "finite element", "Poisson"]
+---
+
+NVIDIA Warp ships two high-level domain modules that build on top of its core kernel and array infrastructure: `warp.sparse` for GPU-accelerated sparse linear algebra, and `warp.fem` for finite-element discretization and assembly. This page covers both modules, from creating block-sparse matrices to assembling and solving a Poisson equation.
+
+<Note>
+Both modules must be imported explicitly — they are not part of the default `import warp as wp` namespace.
+
+```python
+import warp.sparse
+import warp.fem as fem
+```
+</Note>
+
+---
+
+## Sparse matrices (`warp.sparse`)
+
+The `warp.sparse` module implements Block Sparse Row (BSR) matrix operations for simulation. Compressed Sparse Row (CSR) is supported as a special case using 1×1 blocks.
+
+### Creating sparse matrices
+
+The most common starting point is coordinate (COO) triplets:
+
+```python
+import warp as wp
+from warp.sparse import bsr_from_triplets
+
+# Row and column block indices, plus block values
+rows = wp.array([0, 1, 2], dtype=int)
+cols = wp.array([1, 2, 3], dtype=int)
+vals = wp.zeros((3, 2, 2), dtype=wp.float32)  # three 2×2 blocks
+
+# Assemble a BSR matrix with 2×2 blocks
+A = bsr_from_triplets(
+    rows_of_blocks=4,
+    cols_of_blocks=4,
+    rows=rows,
+    columns=cols,
+    values=vals,
+)
+```
+
+Convenience constructors for common patterns:
+
+```python
+from warp.sparse import bsr_zeros, bsr_identity, bsr_diag
+
+# Empty matrix (all zeros)
+A = bsr_zeros(rows_of_blocks=4, cols_of_blocks=4, block_type=wp.float32)
+
+# Identity matrix
+I = bsr_identity(rows_of_blocks=4, block_type=wp.float32)
+
+# Diagonal matrix from a Warp array
+D = bsr_diag(diag=wp.array([1.0, 2.0, 3.0, 4.0]))
+```
+
+### Block sizes
+
+BSR matrices support arbitrary block shapes. The block type maps directly to Warp scalar or matrix types:
+
+| Block shape | `block_type` |
+|---|---|
+| 1×1 (CSR) | `wp.float32` |
+| 3×3 | `wp.mat33` |
+| 2×3 (rectangular) | `wp.mat23` |
+| 6×6 | `wp.matrix(shape=(6,6), dtype=float)` |
+
+```python
+# 1×1 blocks — equivalent to CSR
+A_csr = bsr_zeros(4, 4, block_type=wp.float32)
+
+# 3×3 blocks
+A_bsr = bsr_zeros(2, 2, block_type=wp.mat33)
+```
+
+### Converting between block sizes
+
+Use `bsr_copy()` to change the block size or scalar type of an existing matrix:
+
+```python
+from warp.sparse import bsr_copy, bsr_assign
+
+# BSR (2×2 blocks) → CSR (1×1 blocks)
+A_csr = bsr_copy(A, block_shape=(1, 1))
+
+# CSR → BSR (2×2 blocks)
+A_bsr = bsr_copy(A, block_shape=(2, 2))
+
+# Change scalar precision
+A_f64 = bsr_copy(A, scalar_type=wp.float64)
+
+# In-place conversion
+B = bsr_zeros(rows_of_blocks=4, cols_of_blocks=4, block_type=wp.mat22)
+bsr_assign(src=A, dest=B)
+```
+
+### Matrix operations
+
+`BsrMatrix` overloads standard Python operators:
+
+```python
+C = A + B      # addition
+C = A - B      # subtraction
+C = 2.0 * A    # scalar multiplication
+C = A @ B      # matrix-matrix multiplication
+y = A @ x      # matrix-vector multiplication
+AT = A.transpose()
+
+# In-place versions
+A += B
+A -= B
+A *= 2.0
+```
+
+Lower-level functions give more control over memory allocations:
+
+```python
+from warp.sparse import bsr_mm, bsr_mv, bsr_axpy, bsr_scale
+
+# C = alpha * A @ B + beta * C
+bsr_mm(A, B, C, alpha=1.0, beta=0.0)
+
+# y = alpha * A @ x + beta * y
+bsr_mv(A, x, y, alpha=1.0, beta=0.0)
+
+# y = alpha * x + beta * y  (matrix addition)
+bsr_axpy(x, y, alpha=1.0, beta=1.0)
+
+# A = alpha * A
+bsr_scale(A, alpha=2.0)
+```
+
+### Non-zero block count
+
+The `nnz` attribute on `BsrMatrix` is always an upper bound. The exact count lives on the device. To synchronize it to the host:
+
+```python
+# Upper bound (no synchronization required)
+upper_bound = A.nnz
+
+# Exact count — triggers device synchronization
+exact_nnz = A.nnz_sync()
+```
+
+### Converting back to COO format
+
+```python
+nnz = A.nnz_sync()
+rows = A.uncompress_rows()[:nnz]  # row index of each block
+cols = A.columns[:nnz]            # column index of each block
+vals = A.values[:nnz]             # block values
+```
+
+### Iterative linear solvers
+
+The `warp.optim.linear` module provides iterative solvers that accept both sparse `BsrMatrix` objects and 2D dense Warp arrays as linear operators:
+
+- Conjugate Gradient (CG)
+- Conjugate Residual (CR)
+- Bi-Conjugate Gradient Stabilized (BiCGSTAB)
+- Generalized Minimal Residual (GMRES)
+
+```python
+from warp.optim.linear import cg, bicgstab, gmres, LinearOperator
+
+# Solve A x = b using Conjugate Gradient
+x = wp.zeros_like(b)
+x = cg(A, b, x=x, maxiter=100, tol=1e-6)
+
+# BiCGSTAB — works for non-symmetric systems
+x = bicgstab(A, b, x=x, maxiter=200, tol=1e-8)
+```
+
+Implement a custom operator by subclassing `LinearOperator`:
+
+```python
+from warp.optim.linear import LinearOperator
+
+class MyOperator(LinearOperator):
+    def __init__(self, n):
+        super().__init__(shape=(n, n), dtype=float)
+
+    def matvec(self, x, z, alpha, beta, transpose=False):
+        # z = alpha * A @ x + beta * z
+        wp.launch(my_matvec_kernel, dim=x.shape[0],
+                  inputs=[x, alpha, beta], outputs=[z])
+```
+
+---
+
+## Finite element module (`warp.fem`)
+
+The `warp.fem` module implements a GPU-accelerated FEM pipeline for solving PDEs. It covers geometry definition, function space construction, integrand decoration, form assembly, and solving.
+
+### Basic workflow
+
+<Steps>
+  <Step title="Define geometry">
+    Choose a geometry type matching your problem domain. Warp FEM supports regular grids, triangle meshes, tetrahedral meshes, quad meshes, and hexahedral meshes.
+
+    ```python
+    import warp as wp
+    import warp.fem as fem
+
+    # 2D regular grid: 64×64 cells, unit square
+    geo = fem.Grid2D(res=wp.vec2i(64, 64))
+
+    # 3D regular grid
+    geo_3d = fem.Grid3D(res=wp.vec3i(32, 32, 32))
+
+    # Unstructured triangle mesh
+    geo_tri = fem.Trimesh2D(
+        tri_vertex_indices=indices,  # wp.array, shape (n_tri, 3), dtype=int
+        positions=positions,         # wp.array, shape (n_vert, 2), dtype=wp.vec2
+    )
+
+    # Tetrahedral mesh
+    geo_tet = fem.Tetmesh(
+        tet_vertex_indices=indices,  # wp.array, shape (n_tet, 4), dtype=int
+        positions=positions,         # wp.array, shape (n_vert, 3), dtype=wp.vec3
+    )
+    ```
+  </Step>
+
+  <Step title="Define function spaces">
+    Equip the geometry with shape functions to get a function space. Lagrange polynomials up to degree 3 are supported, as well as Serendipity, B-spline, Nédélec, and Raviart-Thomas elements.
+
+    ```python
+    # Scalar P1 (linear Lagrange) space
+    scalar_space = fem.make_polynomial_space(geo, degree=1)
+
+    # Vector-valued Q2 (quadratic tensor-product) space
+    vector_space = fem.make_polynomial_space(geo, degree=2, dtype=wp.vec2)
+
+    # Discontinuous P0 space
+    dg_space = fem.make_polynomial_space(geo, degree=0, discontinuous=True)
+    ```
+  </Step>
+
+  <Step title="Define integration domains">
+    Choose what part of the geometry to integrate over.
+
+    ```python
+    domain    = fem.Cells(geometry=geo)          # interior cells
+    boundary  = fem.BoundarySides(geo)           # boundary faces/edges
+    ```
+  </Step>
+
+  <Step title="Write integrands">
+    Decorate Python functions with `@fem.integrand`. They run as GPU kernels and can call any Warp built-in.
+
+    ```python
+    @fem.integrand
+    def linear_form(s: fem.Sample, domain: fem.Domain, v: fem.Field):
+        x = domain(s)
+        return v(s) * wp.max(0.0, 1.0 - wp.length(x))
+
+    @fem.integrand
+    def diffusion_form(s: fem.Sample, u: fem.Field, v: fem.Field, nu: float):
+        return nu * wp.dot(fem.grad(u, s), fem.grad(v, s))
+    ```
+
+    Special parameters:
+    - `fem.Sample` — current quadrature sample point (element index + local coordinates)
+    - `fem.Field` — abstract field, replaced at call time with test/trial/discrete fields
+    - `fem.Domain` — integration domain; calling it as `domain(s)` returns the world position
+  </Step>
+
+  <Step title="Assemble linear and bilinear forms">
+    Use `fem.integrate()` to assemble right-hand-side vectors (linear forms) and stiffness matrices (bilinear forms).
+
+    ```python
+    # Right-hand side — result is a wp.array of per-DOF values
+    test  = fem.make_test(space=scalar_space, domain=domain)
+    rhs   = fem.integrate(linear_form, fields={"v": test})
+
+    # Stiffness matrix — result is a warp.sparse.BsrMatrix
+    trial  = fem.make_trial(space=scalar_space, domain=domain)
+    matrix = fem.integrate(diffusion_form, fields={"u": trial, "v": test},
+                           values={"nu": 1.0})
+    ```
+  </Step>
+
+  <Step title="Solve the linear system">
+    Use any compatible solver — the built-in `bsr_cg` for symmetric systems is convenient:
+
+    ```python
+    from warp.sparse import bsr_cg
+
+    x = wp.zeros_like(rhs)
+    bsr_cg(matrix, b=rhs, x=x)
+    ```
+  </Step>
+</Steps>
+
+### Minimal Poisson equation example
+
+This example solves −∇²u = f on the unit square with Dirichlet boundary conditions on the top and bottom edges, following the structure of `warp/examples/fem/example_diffusion.py`:
+
+```python
+import warp as wp
+import warp.fem as fem
+from warp.sparse import bsr_cg
+
+wp.init()
+
+resolution = 64
+viscosity  = 1.0
+boundary_strength = 1e3
+
+# ── 1. Geometry ──────────────────────────────────────────────────────────────
+geo = fem.Grid2D(res=wp.vec2i(resolution))
+
+# ── 2. Function space ─────────────────────────────────────────────────────────
+scalar_space = fem.make_polynomial_space(geo, degree=1)
+
+# ── 3. Integrands ─────────────────────────────────────────────────────────────
+@fem.integrand
+def linear_form(s: fem.Sample, domain: fem.Domain, v: fem.Field):
+    """Constant forcing term f = 1."""
+    return v(s)
+
+@fem.integrand
+def diffusion_form(s: fem.Sample, u: fem.Field, v: fem.Field, nu: float):
+    """Diffusion (Laplacian) bilinear form."""
+    return nu * wp.dot(fem.grad(u, s), fem.grad(v, s))
+
+@fem.integrand
+def y_boundary_projector_form(s: fem.Sample, u: fem.Field, v: fem.Field):
+    """Projector for Dirichlet boundary conditions on Y-aligned sides."""
+    return u(s) * v(s)
+
+# ── 4. Assemble right-hand side ───────────────────────────────────────────────
+domain = fem.Cells(geometry=geo)
+test   = fem.make_test(space=scalar_space, domain=domain)
+rhs    = fem.integrate(linear_form, fields={"v": test})
+
+# ── 5. Assemble stiffness matrix ──────────────────────────────────────────────
+trial  = fem.make_trial(space=scalar_space, domain=domain)
+matrix = fem.integrate(diffusion_form,
+                       fields={"u": trial, "v": test},
+                       values={"nu": viscosity})
+
+# ── 6. Boundary conditions ─────────────────────────────────────────────────────
+boundary    = fem.BoundarySides(geo)
+bd_test     = fem.make_test(space=scalar_space, domain=boundary)
+bd_trial    = fem.make_trial(space=scalar_space, domain=boundary)
+bd_matrix   = fem.integrate(y_boundary_projector_form,
+                             fields={"u": bd_trial, "v": bd_test},
+                             assembly="nodal")
+
+matrix += bd_matrix * boundary_strength
+
+# ── 7. Solve ───────────────────────────────────────────────────────────────────
+x = wp.zeros_like(rhs)
+bsr_cg(matrix, b=rhs, x=x)
+
+print("Solution DOF count:", x.shape[0])
+print("Solution norm:", float(wp.norm(x)))
+```
+
+### Field types
+
+| Field type | Description |
+|---|---|
+| `DiscreteField` | Nodal DOF values interpolated across elements |
+| `ImplicitField` | Wraps an arbitrary Warp function as a field |
+| `UniformField` | Constant value everywhere in the domain |
+| `NonconformingField` | Evaluates a field defined on a different geometry |
+| `GeometryField` | Represents geometry deformation |
+
+Create a `DiscreteField` from a function space:
+
+```python
+field = scalar_space.make_field()          # zero-initialized
+fem.interpolate(my_integrand, dest=field)  # populate from an integrand
+```
+
+### Available operators in integrands
+
+<CardGroup cols={2}>
+  <Card title="Field operators" icon="function">
+    - `fem.grad(u, s)` — gradient
+    - `fem.div(u, s)` — divergence
+    - `fem.curl(u, s)` — curl
+    - `fem.D(u, s)` — generic derivative
+  </Card>
+  <Card title="Domain operators" icon="cube">
+    - `domain(s)` — world position
+    - `fem.normal(domain, s)` — boundary normal
+    - `fem.measure(domain, s)` — area/volume element
+    - `fem.scalar_type(u)` — geometry scalar type
+  </Card>
+</CardGroup>
+
+Discontinuous Galerkin operators (interior sides only):
+
+- `fem.inner(u, s)`, `fem.outer(u, s)` — values on each side of an interface
+- `fem.average(u, s)`, `fem.jump(u, s)` — average and jump across an interface
+- `fem.grad_average(u, s)`, `fem.grad_jump(u, s)` — gradient traces
+
+### Geometry types
+
+| Class | Domain |
+|---|---|
+| `fem.Grid2D` | 2D regular quad grid |
+| `fem.Grid3D` | 3D regular hex grid |
+| `fem.Trimesh2D` | Unstructured triangle mesh |
+| `fem.Quadmesh2D` | Unstructured quad mesh |
+| `fem.Tetmesh` | Unstructured tetrahedral mesh |
+| `fem.Hexmesh` | Unstructured hexahedral mesh |
+| `fem.AdaptiveNanogrid` | Adaptive sparse grid (multi-resolution) |
+
+### High-order curved geometries
+
+Deform any geometry with an arbitrary-order displacement field to create curved elements:
+
+```python
+base_geo = fem.Grid3D(res=wp.vec3i(8, 8, 8))
+
+deformation_space = fem.make_polynomial_space(base_geo, degree=2, dtype=wp.vec3)
+deformation_field = deformation_space.make_field()
+fem.interpolate(deformation_expr, dest=deformation_field)
+
+curved_geo   = deformation_field.make_deformed_geometry()
+scalar_space = fem.make_polynomial_space(curved_geo, degree=2)
+```
+
+### Double-precision mode
+
+By default, `warp.fem` operates in `wp.float32`. Enable double precision by specifying `scalar_type` on the geometry:
+
+<Tabs>
+  <Tab title="Grid geometry">
+    ```python
+    geo = fem.Grid2D(res=wp.vec2i(64, 64), scalar_type=wp.float64)
+    ```
+  </Tab>
+  <Tab title="Mesh geometry">
+    Precision is inferred automatically from the position array dtype:
+
+    ```python
+    positions = wp.array(pos_np, dtype=wp.vec3d)  # float64 positions
+    geo = fem.Tetmesh(indices, positions)          # automatically float64
+    ```
+  </Tab>
+</Tabs>
+
+Write precision-generic integrands using `fem.scalar_type()`:
+
+```python
+@fem.integrand
+def diffusion_form(s: fem.Sample, u: fem.Field, v: fem.Field, nu: float):
+    # fem.scalar_type(u) returns wp.float32 or wp.float64 depending on geometry
+    return fem.scalar_type(u)(nu) * wp.dot(fem.grad(u, s), fem.grad(v, s))
+```
+
+### Performance tips
+
+<AccordionGroup>
+  <Accordion title="Reuse temporary buffers with TemporaryStore">
+    Several `warp.fem` functions allocate scratch buffers on each call. In tight loops, this can add up. Pass a `TemporaryStore` to reuse allocations:
+
+    ```python
+    from warp.fem import TemporaryStore, set_default_temporary_store
+
+    store = TemporaryStore()
+    set_default_temporary_store(store)  # apply globally
+    # or pass per call:
+    matrix = fem.integrate(diffusion_form, fields=..., temporary_store=store)
+    ```
+  </Accordion>
+  <Accordion title="Use partitioned spaces for multi-GPU or partial domains">
+    Partition the geometry to restrict integration to a subset of cells and re-index DOFs locally:
+
+    ```python
+    from warp.fem import LinearGeometryPartition, make_space_partition
+
+    partition    = LinearGeometryPartition(geo, partition_id=0, num_partitions=4)
+    space_part   = make_space_partition(space=scalar_space, geometry_partition=partition)
+    ```
+  </Accordion>
+  <Accordion title="Use mempool allocators to reduce allocation overhead">
+    Warp's mempool allocators batch GPU memory operations and reduce synchronization. Enable them before creating geometry or arrays:
+
+    ```python
+    wp.init()
+    # Mempool allocators are used automatically when available on modern CUDA drivers.
+    # The TemporaryStore mechanism above is the most reliable way to control scratch memory.
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### Visualization with PyVista
+
+Most function spaces expose `vtk_cells()` for exporting to VTK-compatible viewers:
+
+```python
+import numpy as np
+import pyvista
+import warp as wp
+import warp.fem as fem
+
+@fem.integrand
+def ackley(s: fem.Sample, domain: fem.Domain):
+    x = domain(s)
+    return (
+        -20.0 * wp.exp(-0.2 * wp.sqrt(0.5 * wp.length_sq(x)))
+        - wp.exp(0.5 * (wp.cos(2.0 * wp.pi * x[0]) + wp.cos(2.0 * wp.pi * x[1])))
+        + wp.e + 20.0
+    )
+
+geo   = fem.Grid2D(res=wp.vec2i(64, 64),
+                   bounds_lo=wp.vec2(-4.0, -4.0),
+                   bounds_hi=wp.vec2(4.0, 4.0))
+space = fem.make_polynomial_space(geo, degree=3)
+field = space.make_field()
+fem.interpolate(ackley, dest=field)
+
+cells, types = field.space.vtk_cells()
+nodes  = field.space.node_positions().numpy()
+values = field.dof_values.numpy()
+
+grid = pyvista.UnstructuredGrid(cells, types,
+                                np.hstack((nodes, values[:, np.newaxis])))
+grid.point_data["scalar"] = values
+pyvista.Plotter().add_mesh(grid).show()
+```
+
+### Introductory examples
+
+The `warp/examples/fem/` directory ships a full range of reference examples:
+
+| Example file | Problem |
+|---|---|
+| `example_diffusion.py` | 2D diffusion, Neumann/Dirichlet BCs |
+| `example_diffusion_3d.py` | 3D variant |
+| `example_convection_diffusion.py` | Semi-Lagrangian advection |
+| `example_stokes.py` | Incompressible Stokes flow, mixed elements |
+| `example_navier_stokes.py` | Navier-Stokes flow |
+| `example_mixed_elasticity.py` | Nonlinear elasticity |
+| `example_magnetostatics.py` | Curl-curl formulation |
+| `example_elastic_shape_optimization.py` | Shape optimization |
+| `example_diffusion_mgpu.py` | Multi-GPU distributed solve |

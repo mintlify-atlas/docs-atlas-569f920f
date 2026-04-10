@@ -1,0 +1,129 @@
+---
+title: "NVIDIA Warp: GPU-Accelerated Python Framework"
+description: "NVIDIA Warp JIT-compiles Python functions into high-performance GPU and CPU kernels for simulation, robotics, geometry processing, and differentiable ML."
+keywords: ["warp", "nvidia", "gpu", "python", "simulation", "cuda", "jit", "kernels"]
+---
+
+NVIDIA Warp is a Python framework for GPU-accelerated simulation, robotics, and machine learning. Warp takes regular Python functions and JIT-compiles them to efficient kernel code that runs on the CPU or GPU — no CUDA C++ required.
+
+<CardGroup cols={2}>
+  <Card title="Install Warp" icon="download" href="/installation">
+    Get up and running with pip or conda. Supports Python 3.10+, Windows, Linux, and macOS.
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Write your first GPU kernel and simulate one million particles in under 20 lines of Python.
+  </Card>
+</CardGroup>
+
+## What is Warp?
+
+Warp removes the barrier between Python research code and high-performance GPU computation. You write standard Python functions, decorate them with `@wp.kernel`, and Warp compiles them to optimized CUDA or CPU machine code at runtime. The compiled kernels are cached on disk so subsequent runs load instantly.
+
+Warp comes with a rich set of primitives for:
+
+- **Physics simulation** — rigid bodies, soft bodies, fluids, and FEM solvers
+- **Geometry processing** — meshes, volumes (NanoVDB), BVH queries, and raycasting
+- **Robotics** — kinematic chains, spatial math, and contact mechanics
+- **Machine learning** — differentiable kernels that plug into PyTorch, JAX, and Paddle training loops
+
+## Key features
+
+### Just-in-time compilation
+
+Warp uses a Python → C++/CUDA compilation model. When a kernel is launched for the first time, Warp generates C++ or CUDA source from the Python AST, compiles it with LLVM (CPU) or NVRTC (GPU), and caches the result. Subsequent launches in the same session — and across restarts — skip compilation entirely.
+
+```python
+import warp as wp
+
+@wp.kernel
+def scale(x: wp.array(dtype=float), s: float):
+    i = wp.tid()
+    x[i] = x[i] * s
+```
+
+### Automatic differentiation
+
+Warp kernels are differentiable. Use `wp.Tape` to record a forward pass and then call `tape.backward()` to compute gradients with respect to any input array. This makes Warp suitable for gradient-based optimization, differentiable physics, and as a custom layer inside neural network training loops.
+
+```python
+tape = wp.Tape()
+with tape:
+    wp.launch(loss_kernel, dim=n, inputs=[positions, targets, loss])
+tape.backward(loss)
+# positions.grad now holds ∂loss/∂positions
+```
+
+### Framework interoperability
+
+Warp arrays interoperate with NumPy, PyTorch, JAX, and CuPy with zero-copy memory sharing. You can pass a PyTorch tensor directly into a Warp kernel and read results back as a NumPy array without any data copies.
+
+```python
+import torch
+import warp as wp
+import warp.torch  # registers the interop bridge
+
+t = torch.ones(1024, device="cuda")
+w = wp.from_torch(t)           # zero-copy alias
+wp.launch(my_kernel, dim=1024, inputs=[w])
+result = wp.to_torch(w)        # back to PyTorch, still no copy
+```
+
+### Rich built-in types
+
+Inside kernels, Warp provides strongly-typed math primitives that map directly to GPU register types:
+
+| Category | Types |
+|---|---|
+| Scalars | `float`, `int`, `bool`, `float16`, `float64`, `uint8`, … |
+| Vectors | `vec2`, `vec3`, `vec4` (and typed variants like `vec3f`, `vec3d`) |
+| Matrices | `mat22`, `mat33`, `mat44` |
+| Quaternions | `quat` |
+| Spatial | `transform`, `spatial_vector`, `spatial_matrix` |
+| Arrays | `array`, `array2d`, `array3d`, `array4d` |
+
+### Multi-dimensional kernel launches
+
+Kernels can be launched over 1D, 2D, 3D, or 4D grids of threads. Use `wp.tid()` inside the kernel to retrieve the current thread's index in each dimension.
+
+```python
+# 2-D launch over a 1024×1024 image
+wp.launch(process_image, dim=(1024, 1024), inputs=[img])
+
+@wp.kernel
+def process_image(img: wp.array2d[wp.vec3]):
+    i, j = wp.tid()
+    img[i, j] = img[i, j] * 0.5
+```
+
+## Use cases
+
+<CardGroup cols={2}>
+  <Card title="Physics simulation" icon="atom">
+    Rigid body dynamics, soft body deformation, fluid simulation, and finite element analysis — all accelerated on the GPU.
+  </Card>
+  <Card title="Robotics" icon="robot">
+    Differentiable kinematic and dynamic models, contact-rich manipulation, and large-scale parallel environment rollouts.
+  </Card>
+  <Card title="Geometry processing" icon="cube">
+    Mesh queries, BVH traversal, signed distance fields, NanoVDB volumes, and marching cubes — directly in Python.
+  </Card>
+  <Card title="Machine learning" icon="brain">
+    Custom differentiable layers, physics-informed neural networks, and GPU data preprocessing pipelines.
+  </Card>
+</CardGroup>
+
+## Platform support
+
+| Platform | CPU architectures | GPU support |
+|---|---|---|
+| Windows | x86-64 | CUDA (GeForce GTX 9xx or newer) |
+| Linux | x86-64, ARMv8 | CUDA (GeForce GTX 9xx or newer) |
+| macOS | Apple Silicon (ARMv8) | CPU only |
+
+<Note>
+  Intel-based macOS (x86_64) is no longer supported. If you use an Intel Mac, use Warp 1.9.x or earlier.
+</Note>
+
+## License
+
+Warp is provided under the [Apache License, Version 2.0](https://github.com/NVIDIA/warp/blob/main/LICENSE.md). It is free to use for research and commercial purposes.

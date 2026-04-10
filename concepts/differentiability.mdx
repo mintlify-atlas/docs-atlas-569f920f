@@ -1,0 +1,407 @@
+---
+title: "Automatic Differentiation with Warp Tape"
+description: "Compute gradients in NVIDIA Warp via reverse-mode autodiff: record kernel launches on wp.Tape, run backward passes, and define custom adjoint functions."
+keywords: ["warp", "autodiff", "differentiability", "gradient", "tape", "backward", "requires_grad", "wp.Tape", "adjoint", "custom gradient"]
+---
+
+NVIDIA Warp supports reverse-mode automatic differentiation through a source-code transformation approach. For every kernel definition, Warp generates both a forward kernel and an adjoint (backward) kernel. This page explains how to record computations on a `wp.Tape`, run backward passes, define custom gradients, and avoid common pitfalls.
+
+## The autodiff model
+
+Warp uses **source-code transformation** to generate adjoint kernels. During compilation, Warp produces a backward version of each `@wp.kernel` function. The backward kernel accumulates partial derivatives with respect to every differentiable input array.
+
+To differentiate through a sequence of kernel launches:
+
+1. Create arrays with `requires_grad=True` for any tensors you want gradients for.
+2. Record forward kernel launches inside a `wp.Tape` context.
+3. Call `tape.backward()` to run the backward pass.
+4. Read gradients from `array.grad`.
+
+---
+
+## Marking arrays as differentiable
+
+Any array that participates in the differentiable computation chain must be created with `requires_grad=True`:
+
+```python Creating differentiable arrays
+import warp as wp
+
+x = wp.array([1.0, 2.0, 3.0], dtype=float, requires_grad=True)
+y = wp.zeros_like(x)
+```
+
+After a backward pass, the gradient with respect to `x` is available on `x.grad`.
+
+---
+
+## Recording and replaying with `wp.Tape`
+
+`wp.Tape` records all kernel launches that occur within its context. Calling `tape.backward()` replays those launches in reverse order, accumulating gradients:
+
+```python Complete tape example
+import warp as wp
+
+@wp.kernel
+def kernel_func(x: wp.array[float], y: wp.array[float]):
+    tid = wp.tid()
+    y[tid] = x[tid] ** 2.0 + 3.0 * x[tid] + 1.0
+
+x = wp.array([1.0, 2.0, 3.0], dtype=float, requires_grad=True)
+y = wp.zeros_like(x)
+
+tape = wp.Tape()
+with tape:
+    wp.launch(kernel_func, x.shape, inputs=[x], outputs=[y])
+
+# seed the backward pass with dy/dy = 1 for each element
+tape.backward(grads={y: wp.ones_like(x)})
+
+print(x.grad)   # [5. 7. 9.] — d/dx (x^2 + 3x + 1) = 2x + 3
+```
+
+You can also use `wp.Tape` as a context manager that captures the return value directly:
+
+```python Tape as context manager
+with wp.Tape() as tape:
+    wp.launch(kernel_func, x.shape, inputs=[x], outputs=[y])
+
+tape.backward(grads={y: wp.ones_like(x)})
+```
+
+### Seeding the backward pass
+
+`tape.backward()` accepts either a scalar loss array or a `grads` dictionary:
+
+<Tabs>
+  <Tab title="Scalar loss">
+    ```python
+    loss = wp.zeros(1, dtype=float, requires_grad=True)
+
+    with wp.Tape() as tape:
+        wp.launch(loss_kernel, dim=n, inputs=[x, loss])
+
+    # implicitly sets loss.grad = 1.0
+    tape.backward(loss)
+    ```
+  </Tab>
+  <Tab title="Gradient dictionary">
+    ```python
+    with wp.Tape() as tape:
+        wp.launch(compute, dim=n, inputs=[x], outputs=[y])
+
+    # explicitly provide output gradients
+    tape.backward(grads={y: wp.ones_like(y)})
+    ```
+  </Tab>
+</Tabs>
+
+### Zeroing gradients for multiple passes
+
+Gradients **accumulate** across backward passes. Zero them before each new pass:
+
+```python Resetting gradients
+for _ in range(iterations):
+    with tape:
+        wp.launch(kernel, dim=n, inputs=[x, loss])
+
+    tape.backward(loss)
+    update(x)
+
+    tape.zero()   # must zero before the next backward pass
+```
+
+---
+
+## A full training loop example
+
+The following example shows how to minimize a simple quadratic loss using Warp's autodiff:
+
+```python Gradient descent with wp.Tape
+import warp as wp
+import numpy as np
+
+@wp.kernel
+def compute_loss(x: wp.array[float], target: wp.array[float], loss: wp.array[float]):
+    tid = wp.tid()
+    diff = x[tid] - target[tid]
+    wp.atomic_add(loss, 0, diff * diff)
+
+n = 8
+x = wp.array(np.ones(n, dtype=np.float32), dtype=float, requires_grad=True)
+target = wp.array(np.zeros(n, dtype=np.float32), dtype=float)
+loss = wp.zeros(1, dtype=float, requires_grad=True)
+
+lr = 0.1
+for step in range(20):
+    loss.zero_()
+
+    with wp.Tape() as tape:
+        wp.launch(compute_loss, dim=n, inputs=[x, target, loss])
+
+    tape.backward(loss)
+
+    # gradient descent step
+    x_np = x.numpy() - lr * x.grad.numpy()
+    x = wp.array(x_np, dtype=float, requires_grad=True)
+
+    tape.zero()
+    print(f"step {step:2d}  loss={loss.numpy()[0]:.4f}")
+```
+
+---
+
+## Copying is differentiable
+
+`wp.copy()`, `wp.clone()`, and `array.assign()` all participate in the computation graph and correctly propagate gradients:
+
+```python Differentiable copy
+@wp.kernel
+def double(x: wp.array[float], y: wp.array[float]):
+    tid = wp.tid()
+    y[tid] = x[tid] * 2.0
+
+x = wp.array([0.0, 1.0, 2.0], dtype=float, requires_grad=True)
+y = wp.zeros_like(x)
+z = wp.zeros_like(x)
+
+with wp.Tape() as tape:
+    wp.launch(double, dim=3, inputs=[x, y])
+    wp.copy(z, y)               # differentiable copy
+
+tape.backward(grads={z: wp.ones_like(x)})
+print(x.grad)   # [2. 2. 2.]
+```
+
+---
+
+## Avoiding array overwrites
+
+In Warp, the user manages memory explicitly. Overwriting an array that was previously read corrupts the backward pass because the adjoint kernel cannot access the original forward values.
+
+<Warning>
+**Never overwrite an array that has already been read** within a tape context if you need correct gradients. Allocate separate arrays for each simulation step.
+</Warning>
+
+```python Array overwrite hazard
+# WRONG: force[] is overwritten before the backward pass uses its first value
+with wp.Tape() as tape:
+    wp.launch(compute_forces, dim=n, inputs=[pos0, vel0], outputs=[force])
+    wp.launch(simulate, dim=n, inputs=[pos0, vel0, force], outputs=[pos1, vel1])
+    wp.launch(compute_forces, dim=n, inputs=[pos1, vel1], outputs=[force])  # overwrites!
+    wp.launch(simulate, dim=n, inputs=[pos1, vel1, force], outputs=[pos2, vel2])
+
+# CORRECT: use separate arrays for each step
+with wp.Tape() as tape:
+    wp.launch(compute_forces, dim=n, inputs=[pos0, vel0], outputs=[force0])
+    wp.launch(simulate, dim=n, inputs=[pos0, vel0, force0], outputs=[pos1, vel1])
+    wp.launch(compute_forces, dim=n, inputs=[pos1, vel1], outputs=[force1])
+    wp.launch(simulate, dim=n, inputs=[pos1, vel1, force1], outputs=[pos2, vel2])
+```
+
+To automatically detect overwrites during development:
+
+```python Overwrite detection
+wp.config.verify_autograd_array_access = True
+```
+
+This flags any array that is written after being read within the same tape context.
+
+---
+
+## Custom gradient functions
+
+### `@wp.func_grad`
+
+When Warp's automatically generated adjoint is incorrect or undefined, you can supply a custom gradient using `@wp.func_grad`. A common case is guarding against division by zero in a square root:
+
+```python Custom gradient for safe_sqrt
+@wp.func
+def safe_sqrt(x: float):
+    return wp.sqrt(x)
+
+@wp.func_grad(safe_sqrt)
+def adj_safe_sqrt(x: float, adj_ret: float):
+    # avoid inf gradient at x == 0
+    if x > 0.0:
+        wp.adjoint[x] += 1.0 / (2.0 * wp.sqrt(x)) * adj_ret
+
+@wp.kernel
+def run_safe_sqrt(xs: wp.array[float], output: wp.array[float]):
+    i = wp.tid()
+    output[i] = safe_sqrt(xs[i])
+
+xs = wp.array([1.0, 2.0, 0.0], dtype=wp.float32, requires_grad=True)
+ys = wp.zeros_like(xs)
+
+with wp.Tape() as tape:
+    wp.launch(run_safe_sqrt, dim=len(xs), inputs=[xs], outputs=[ys])
+
+tape.backward(grads={ys: wp.ones_like(ys)})
+
+print("ys     ", ys)      # [1.        1.4142135 0.       ]
+print("xs.grad", xs.grad) # [0.5        0.35355338 0.        ]
+```
+
+The custom grad function signature consists of the **forward function's inputs** followed by the **adjoints of its outputs** (prefixed `adj_`). Use `wp.adjoint[arg]` to accumulate partial derivatives.
+
+### `@wp.func_replay`
+
+When a function's backward pass requires access to values computed in the forward pass — such as an array index from `wp.atomic_add` — a custom **replay** function can cache those values:
+
+```python Custom replay for reversible atomic increment
+@wp.func
+def reversible_increment(
+    buf: wp.array[int],
+    buf_index: int,
+    value: int,
+    thread_values: wp.array[int],
+    tid: int,
+):
+    next_index = wp.atomic_add(buf, buf_index, value)
+    # store per-thread index for the backward pass
+    thread_values[tid] = next_index
+    return next_index
+
+@wp.func_replay(reversible_increment)
+def replay_reversible_increment(
+    buf: wp.array[int],
+    buf_index: int,
+    value: int,
+    thread_values: wp.array[int],
+    tid: int,
+):
+    # in the backward pass, return the cached index
+    return thread_values[tid]
+```
+
+The replay function must have the same signature as the forward function.
+
+---
+
+## Inline gradient computation with `wp.grad()`
+
+`wp.grad()` computes the gradient of a `@wp.func` at specific input values **during the forward pass**, without recording on a tape. This is efficient when you need per-element Jacobian rows in a single launch:
+
+```python wp.grad() inline usage
+@wp.func
+def squared_norm(x: float, y: float):
+    return x * x + y * y
+
+@wp.kernel(enable_backward=False)
+def compute_jacobian(
+    x: wp.array[float],
+    y: wp.array[float],
+    z: wp.array[float],
+    J: wp.array2d[float],
+):
+    i = wp.tid()
+    z[i] = squared_norm(x[i], y[i])
+
+    # compute d(x^2+y^2)/dx and d(x^2+y^2)/dy inline
+    grad_x, grad_y = wp.grad(squared_norm)(x[i], y[i])
+    J[i, 0] = grad_x
+    J[i, 1] = grad_y
+```
+
+<Note>
+`wp.grad()` only supports single-output functions and cannot be called from Python directly — only from within a `@wp.kernel` or `@wp.func`.
+</Note>
+
+---
+
+## Limitations
+
+<AccordionGroup>
+  <Accordion title="In-place multiplication and division">
+    In-place `*=` and `/=` are **not differentiable**. Use in-place `+=` and `-=` instead, or write to a new array.
+
+    ```python
+    # supported
+    a[i] += b[i]
+    a[i] -= b[i]
+
+    # not differentiable — incorrect gradients will result
+    # a[i] *= 2.0
+    # a[i] /= scale
+    ```
+  </Accordion>
+  <Accordion title="Dynamic loops">
+    Dynamic loops are not replayed or unrolled during the backward pass. If the adjoint of a loop body depends on intermediate values accumulated across iterations (e.g., a running product), the gradients will be incorrect.
+
+    ```python
+    # safe: adjoint of x[i] doesn't depend on intermediate sum values
+    for i in range(iters):
+        sum += x[i]
+
+    # NOT safe: adjoint of x[i] depends on prod at each step
+    for i in range(iters):
+        prod *= x[i]
+    ```
+
+    Workaround: unroll the loop or store intermediate values in an array.
+  </Accordion>
+  <Accordion title="Vector and matrix component re-assignment">
+    Within a kernel, each component of a locally defined vector, matrix, or quaternion may only be assigned once (beyond default initialization). Subsequent direct reassignment (`=`) will produce incorrect gradients; use `+=` or `-=` for updates.
+  </Accordion>
+  <Accordion title="Kernels with enable_backward=False">
+    If a kernel is compiled with `enable_backward=False`, running the tape backward through it will emit a warning and produce incorrect gradients. Use this flag only for kernels that are not part of any differentiable computation.
+  </Accordion>
+  <Accordion title="Custom gradient functions with generic arguments">
+    It is not currently possible to define `@wp.func_grad` or `@wp.func_replay` for functions whose signatures use generic type arguments (`Any` or `wp.array[Any]`).
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Visualizing the computation graph
+
+`tape.visualize()` generates a GraphViz dot file showing which arrays flow between kernel launches, and which arrays have `requires_grad=True` (shown in green):
+
+```python Visualizing the tape
+with wp.Tape() as tape:
+    wp.launch(kernel_a, dim=n, inputs=[a, b], outputs=[c])
+    wp.launch(kernel_b, dim=n, inputs=[c, d], outputs=[result])
+
+tape.visualize(
+    filename="tape.dot",
+    array_labels={a: "a", b: "b", c: "c", result: "result"},
+)
+```
+
+Render the graph to SVG with:
+
+```bash Render to SVG
+dot -Tsvg tape.dot -o tape.svg
+```
+
+---
+
+## Disabling backward pass generation
+
+If you don't need gradients at all, you can disable adjoint kernel generation globally to reduce compile time and memory use:
+
+```python Disable all backward passes
+wp.config.enable_backward = False
+```
+
+Or per-kernel:
+
+```python Per-kernel disable
+@wp.kernel(enable_backward=False)
+def forward_only_kernel(x: wp.array[float]):
+    tid = wp.tid()
+    x[tid] = x[tid] * 2.0
+```
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Kernels and functions" icon="microchip" href="/concepts/kernels-and-functions">
+    Learn how Warp compiles Python functions to GPU kernels and how to embed native CUDA code.
+  </Card>
+  <Card title="Arrays and types" icon="cube" href="/concepts/arrays-and-types">
+    Understand array creation, scalar types, vectors, matrices, and the requires_grad flag.
+  </Card>
+</CardGroup>

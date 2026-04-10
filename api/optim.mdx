@@ -1,0 +1,340 @@
+---
+title: "warp.optim: Optimization Algorithms"
+description: "API reference for warp.optim, NVIDIA Warp's GPU-accelerated gradient descent optimizers (Adam, SGD) and Krylov iterative linear solvers for sparse systems."
+---
+
+The `warp.optim` module in NVIDIA Warp provides gradient-based optimizers and iterative linear solvers for GPU-accelerated optimization problems. It includes `Adam` and `SGD` optimizers for updating parameter arrays using computed gradients, and the `warp.optim.linear` submodule with conjugate gradient and other Krylov methods for solving sparse linear systems.
+
+<Note>
+  `warp.optim` must be explicitly imported: `import warp.optim`. The linear submodule is available as `warp.optim.linear` or can be imported separately: `from warp.optim.linear import cg`.
+</Note>
+
+## Adam optimizer
+
+Adaptive Moment Estimation (Adam) optimizer. Maintains first- and second-moment estimates of the gradient to compute per-parameter adaptive learning rates. The interface mirrors `torch.optim.Adam`.
+
+**Supported dtypes:** `wp.float16`, `wp.float32`, `wp.vec3`
+
+```python
+warp.optim.Adam(
+    params: list[wp.array] = None,
+    lr: float = 0.001,
+    betas: tuple[float, float] = (0.9, 0.999),
+    eps: float = 1e-8,
+)
+```
+
+<ParamField path="params" type="list[wp.array]">
+  List of Warp arrays to optimize. Can be set later via `set_params()`.
+</ParamField>
+<ParamField path="lr" type="float">
+  Learning rate (step size).
+</ParamField>
+<ParamField path="betas" type="tuple[float, float]">
+  Exponential decay rates for the first moment (`beta1`) and second moment (`beta2`).
+</ParamField>
+<ParamField path="eps" type="float">
+  Numerical stability term added to the denominator.
+</ParamField>
+
+### Adam methods
+
+| Method | Signature | Description |
+|---|---|---|
+| `step(grad)` | `(list[wp.array])` | Apply one Adam update using provided gradient arrays |
+| `set_params(params)` | `(list[wp.array])` | Set or replace parameter arrays and allocate moment buffers |
+| `reset_internal_state()` | `()` | Zero moment buffers and reset step counter |
+
+---
+
+## SGD optimizer
+
+Stochastic Gradient Descent with optional momentum, Nesterov acceleration, and weight decay. The interface mirrors `torch.optim.SGD`.
+
+```python
+warp.optim.SGD(
+    params: list[wp.array] = None,
+    lr: float = 0.001,
+    momentum: float = 0.0,
+    dampening: float = 0.0,
+    weight_decay: float = 0.0,
+    nesterov: bool = False,
+)
+```
+
+<ParamField path="params" type="list[wp.array]">
+  List of Warp arrays to optimize.
+</ParamField>
+<ParamField path="lr" type="float">
+  Learning rate.
+</ParamField>
+<ParamField path="momentum" type="float">
+  Momentum factor. Set to `0.0` for vanilla gradient descent.
+</ParamField>
+<ParamField path="dampening" type="float">
+  Dampening factor for momentum.
+</ParamField>
+<ParamField path="weight_decay" type="float">
+  L2 regularization coefficient.
+</ParamField>
+<ParamField path="nesterov" type="bool">
+  Use Nesterov momentum. Requires `momentum > 0` and `dampening = 0`.
+</ParamField>
+
+### SGD methods
+
+| Method | Signature | Description |
+|---|---|---|
+| `step(grad)` | `(list[wp.array])` | Apply one SGD update |
+| `set_params(params)` | `(list[wp.array])` | Set parameter arrays and allocate momentum buffers |
+| `reset_internal_state()` | `()` | Zero momentum buffers and reset step counter |
+
+---
+
+## Optimization loop example
+
+```python
+import warp as wp
+import warp.optim
+
+wp.init()
+
+N = 1024
+
+# Parameters and target
+params = wp.array([1.0] * N, dtype=wp.float32, device="cuda", requires_grad=True)
+target = wp.array([0.5] * N, dtype=wp.float32, device="cuda")
+loss   = wp.zeros(1, dtype=wp.float32, device="cuda", requires_grad=True)
+
+@wp.kernel
+def compute_loss(
+    params: wp.array(dtype=float),
+    target: wp.array(dtype=float),
+    loss: wp.array(dtype=float),
+):
+    i = wp.tid()
+    diff = params[i] - target[i]
+    wp.atomic_add(loss, 0, diff * diff)
+
+optimizer = warp.optim.Adam(params=[params], lr=0.01)
+
+for step in range(200):
+    tape = wp.Tape()
+    loss.zero_()
+
+    with tape:
+        wp.launch(compute_loss, dim=N, inputs=[params, target, loss])
+
+    tape.backward(loss)
+
+    # Pass gradients and step
+    optimizer.step(grad=[params.grad])
+    tape.zero()
+
+print(f"Final loss: {loss.numpy()[0]:.6f}")
+```
+
+---
+
+## warp.optim.linear — iterative linear solvers
+
+`warp.optim.linear` provides GPU-accelerated Krylov iterative solvers. They work with `BsrMatrix` sparse matrices, dense 2D arrays, and custom `LinearOperator` objects.
+
+### LinearOperator
+
+A lightweight wrapper that presents any matrix-vector product as an operator for use in solvers.
+
+```python
+warp.optim.linear.LinearOperator(
+    shape: tuple[int, int],
+    dtype: type,
+    device: wp.Device,
+    matvec: Callable,
+)
+```
+
+The `matvec` callable must have the signature:
+
+```python
+def matvec(x: wp.array, y: wp.array, z: wp.array, alpha: Scalar, beta: Scalar):
+    """Compute z = alpha * (A @ x) + beta * y."""
+    ...
+```
+
+**Properties:** `shape`, `dtype`, `device`, `matvec`, `scalar_type`
+
+### aslinearoperator()
+
+Cast a dense array or sparse matrix to a `LinearOperator`.
+
+```python
+warp.optim.linear.aslinearoperator(A: wp.array | BsrMatrix | LinearOperator) -> LinearOperator
+```
+
+Accepts:
+- `BsrMatrix` — sparse matrix-vector product
+- 2D `wp.array` — dense matrix-vector product
+- 1D `wp.array` — treats as a diagonal matrix
+- `LinearOperator` — returned as-is
+
+### preconditioner()
+
+Build a preconditioner for use with iterative solvers.
+
+```python
+warp.optim.linear.preconditioner(
+    A: wp.array | BsrMatrix | LinearOperator,
+    ptype: str = "diag",
+) -> LinearOperator
+```
+
+<ParamField path="ptype" type="str">
+  Preconditioner type:
+  - `"diag"` — Jacobi (diagonal) preconditioner
+  - `"diag_abs"` — Jacobi using absolute diagonal values
+  - `"id"` — identity (no preconditioning)
+</ParamField>
+
+### Iterative solvers
+
+<Accordion title="cg() — Conjugate Gradient">
+
+Solve a symmetric positive-definite linear system `A x = b`.
+
+```python
+warp.optim.linear.cg(
+    A: wp.array | BsrMatrix | LinearOperator,
+    b: wp.array,
+    x: wp.array = None,
+    maxiter: int = None,
+    tol: float = 1e-6,
+    check_every: int = 10,
+    M: LinearOperator = None,
+    use_cuda_graph: bool = True,
+    quiet: bool = False,
+) -> wp.array
+```
+
+<ParamField path="A" type="BsrMatrix | wp.array | LinearOperator" required>
+  The system matrix. Must be symmetric positive-definite for CG.
+</ParamField>
+<ParamField path="b" type="wp.array" required>
+  Right-hand side vector.
+</ParamField>
+<ParamField path="x" type="wp.array">
+  Initial guess (in-place solution). Allocated as zero if not provided.
+</ParamField>
+<ParamField path="maxiter" type="int">
+  Maximum number of iterations. Defaults to the matrix size.
+</ParamField>
+<ParamField path="tol" type="float">
+  Convergence tolerance on the relative residual norm.
+</ParamField>
+<ParamField path="M" type="LinearOperator">
+  Optional preconditioner.
+</ParamField>
+<ParamField path="use_cuda_graph" type="bool">
+  Capture solver iterations in a CUDA graph for reduced overhead.
+</ParamField>
+
+<ResponseField name="return" type="wp.array">
+  The solution vector `x`.
+</ResponseField>
+
+</Accordion>
+
+<Accordion title="bicgstab() — BiCGSTAB">
+
+Solve a general (non-symmetric) linear system using Biconjugate Gradient Stabilized.
+
+```python
+warp.optim.linear.bicgstab(
+    A: wp.array | BsrMatrix | LinearOperator,
+    b: wp.array,
+    x: wp.array = None,
+    maxiter: int = None,
+    tol: float = 1e-6,
+    check_every: int = 10,
+    M: LinearOperator = None,
+    use_cuda_graph: bool = True,
+    quiet: bool = False,
+) -> wp.array
+```
+
+</Accordion>
+
+<Accordion title="cr() — Conjugate Residual">
+
+Solve a symmetric (but not necessarily positive-definite) system.
+
+```python
+warp.optim.linear.cr(
+    A: wp.array | BsrMatrix | LinearOperator,
+    b: wp.array,
+    x: wp.array = None,
+    maxiter: int = None,
+    tol: float = 1e-6,
+    M: LinearOperator = None,
+    use_cuda_graph: bool = True,
+) -> wp.array
+```
+
+</Accordion>
+
+<Accordion title="gmres() — Generalized Minimal Residual">
+
+Solve a general linear system with GMRES (restarts supported).
+
+```python
+warp.optim.linear.gmres(
+    A: wp.array | BsrMatrix | LinearOperator,
+    b: wp.array,
+    x: wp.array = None,
+    maxiter: int = None,
+    restart: int = 31,
+    tol: float = 1e-6,
+    M: LinearOperator = None,
+    use_cuda_graph: bool = True,
+) -> wp.array
+```
+
+<ParamField path="restart" type="int">
+  Number of Arnoldi steps before restarting. Larger values improve convergence but require more memory.
+</ParamField>
+
+</Accordion>
+
+### Custom LinearOperator example
+
+```python
+import warp as wp
+from warp.optim.linear import LinearOperator, cg
+
+@wp.kernel
+def apply_diagonal(
+    diag: wp.array(dtype=float),
+    x: wp.array(dtype=float),
+    y: wp.array(dtype=float),
+    z: wp.array(dtype=float),
+    alpha: float,
+    beta: float,
+):
+    i = wp.tid()
+    z[i] = alpha * diag[i] * x[i] + beta * y[i]
+
+diag = wp.array([2.0, 3.0, 4.0, 5.0], dtype=float, device="cuda")
+
+def my_matvec(x, y, z, alpha, beta):
+    wp.launch(apply_diagonal, dim=len(diag), inputs=[diag, x, y, z, alpha, beta], device="cuda")
+
+A = LinearOperator(
+    shape=(4, 4),
+    dtype=wp.float32,
+    device=wp.get_device("cuda"),
+    matvec=my_matvec,
+)
+
+b = wp.array([1.0, 2.0, 3.0, 4.0], dtype=float, device="cuda")
+x = cg(A, b, tol=1e-8)
+print(x.numpy())  # [0.5, 0.667, 0.75, 0.8]
+```

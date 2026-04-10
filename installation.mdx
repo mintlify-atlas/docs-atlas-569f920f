@@ -1,0 +1,258 @@
+---
+title: "Install NVIDIA Warp"
+description: "Install NVIDIA Warp via pip, conda, or from source. Covers Python and CUDA driver requirements, platform support, and optional dependencies."
+keywords: ["warp", "install", "pip", "conda", "cuda", "python", "gpu", "setup"]
+---
+
+This page covers how to install NVIDIA Warp, the GPU-accelerated Python framework for simulation and machine learning. Warp is distributed as the `warp-lang` package on PyPI and conda-forge, and can also be built from source.
+
+## Requirements
+
+Before installing, verify your environment meets these requirements:
+
+- **Python**: 3.10 or newer
+- **Operating system**: Windows or Linux (x86-64 or ARMv8); macOS requires Apple Silicon
+- **GPU** *(optional)*: CUDA-capable NVIDIA GPU, minimum GeForce GTX 9xx series
+
+<Note>
+  Intel-based macOS (x86_64) is no longer supported. Use Warp 1.9.x or earlier if you have an Intel Mac.
+</Note>
+
+## Install Warp
+
+<Tabs>
+  <Tab title="pip">
+    <Steps>
+      <Step title="Install from PyPI">
+        The fastest way to install Warp is with pip. The PyPI packages are built against the CUDA 12 runtime.
+
+        ```bash
+        pip install warp-lang
+        ```
+      </Step>
+      <Step title="Install with examples (optional)">
+        To run the built-in examples and USD-related features, install the `[examples]` extra. This pulls in dependencies such as `pyglet`, `matplotlib`, `pillow`, and `usd-core`.
+
+        ```bash
+        pip install warp-lang[examples]
+        ```
+
+        <Note>
+          On Linux aarch64 systems (such as NVIDIA DGX Spark), the `[examples]` extra automatically installs `usd-exchange` instead of `usd-core`, since `usd-core` wheels are not available for that platform.
+        </Note>
+      </Step>
+      <Step title="Verify the installation">
+        Run the following to confirm Warp initializes correctly and lists available devices:
+
+        ```bash
+        python -c "import warp as wp; wp.init()"
+        ```
+
+        You should see output similar to:
+
+        ```text
+        Warp 1.13.0 initialized:
+        CUDA Toolkit 12.x, Driver 12.x
+        Devices:
+            "cpu"      : "x86_64"
+            "cuda:0"   : "NVIDIA GeForce RTX 3090" (24 GiB, sm_86, mempool enabled)
+        Kernel cache:
+            /home/user/.cache/warp/1.13.0
+        ```
+
+        <Check>Warp is installed and ready to use.</Check>
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="conda">
+    Warp is available on the [conda-forge](https://anaconda.org/conda-forge/warp-lang) channel. By default, the CUDA variant with the latest toolkit version is installed.
+
+    <Steps>
+      <Step title="Install the default CUDA build">
+        ```bash
+        conda install conda-forge::warp-lang
+        ```
+      </Step>
+      <Step title="Install a specific variant (optional)">
+        Use a build string filter to select a specific CUDA version or a CPU-only build:
+
+        <CodeGroup>
+          ```bash CPU-only
+          conda install conda-forge::warp-lang=*=*cpu*
+          ```
+
+          ```bash CUDA 12.9
+          conda install conda-forge::warp-lang=*=*cuda129*
+          ```
+        </CodeGroup>
+      </Step>
+      <Step title="Verify the installation">
+        ```bash
+        python -c "import warp as wp; wp.init()"
+        ```
+
+        <Check>Warp is installed via conda and ready to use.</Check>
+      </Step>
+    </Steps>
+
+    <Warning>
+      When building and running Warp in different conda environments, make sure the build environment uses the same or an older C++ runtime library than the execution environment. A mismatch can produce an error such as `version 'GLIBCXX_3.4.30' not found`. Fix it with `conda install -c conda-forge libstdcxx-ng=12.1` or newer in the runtime environment.
+    </Warning>
+  </Tab>
+  <Tab title="Nightly builds">
+    Nightly builds from the `main` branch are published to the NVIDIA Package Index. These are built with the CUDA 12 runtime and are not available for macOS.
+
+    <Steps>
+      <Step title="Install the latest nightly">
+        ```bash
+        pip install -U --pre warp-lang --extra-index-url=https://pypi.nvidia.com/
+        ```
+      </Step>
+      <Step title="Persist the index URL (optional)">
+        To avoid specifying the index URL on every install, add it as an environment variable:
+
+        ```bash
+        export PIP_EXTRA_INDEX_URL="https://pypi.nvidia.com"
+        ```
+
+        Then you can install nightly builds with a plain `pip install --pre warp-lang`.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="Build from source">
+    Building from source gives you full control over the CUDA Toolkit version and lets you modify the native library.
+
+    <Steps>
+      <Step title="Install build tools">
+        You need the following tools installed before building:
+
+        | Tool | Minimum version |
+        |---|---|
+        | GCC (Linux) | 9.4 |
+        | Microsoft Visual Studio (Windows) | 2019 |
+        | CUDA Toolkit | 12.0 |
+        | Git Large File Storage | any |
+
+        Download the [CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit) and install [Git LFS](https://git-lfs.com) before proceeding.
+      </Step>
+      <Step title="Clone the repository">
+        ```bash
+        git clone https://github.com/NVIDIA/warp.git
+        cd warp
+        git lfs pull
+        ```
+      </Step>
+      <Step title="Build the native library">
+        Run `build_lib.py` to compile the CUDA and CPU shared libraries. This takes approximately 5 minutes on a typical machine.
+
+        ```bash
+        python build_lib.py
+        ```
+
+        The script outputs platform-specific binaries to `warp/bin/`. If your CUDA Toolkit is installed in a non-default location, pass the path explicitly:
+
+        ```bash
+        python build_lib.py --cuda-path="/usr/local/cuda-12.9"
+        ```
+      </Step>
+      <Step title="Install the Python package">
+        Install Warp in editable mode so that modifications to the Python source are reflected immediately without reinstalling:
+
+        ```bash
+        pip install -e .
+        ```
+      </Step>
+      <Step title="Verify the build">
+        ```bash
+        python -c "import warp as wp; wp.init()"
+        ```
+
+        <Check>Warp was built from source and is installed in editable mode.</Check>
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+## CUDA driver requirements
+
+The pre-built wheels on PyPI require a minimum NVIDIA driver version depending on the CUDA Toolkit they were compiled against:
+
+| Build | Minimum NVIDIA driver |
+|---|---|
+| CUDA Toolkit 12.x (PyPI default) | 525 |
+| CUDA Toolkit 13.x (GitHub Releases) | 580 |
+
+If your driver is too old, Warp will warn you at startup:
+
+```text
+Warp UserWarning:
+   Insufficient CUDA driver version.
+   The minimum required CUDA driver version is 12.0, but the installed CUDA driver version is 11.8.
+```
+
+In this case, CUDA devices will be unavailable but the CPU backend still works. To resolve the issue:
+
+- Update your NVIDIA driver to the required version.
+- Install a Warp build compiled against an older CUDA Toolkit (see the [GitHub Releases](https://github.com/NVIDIA/warp/releases) page).
+- Build Warp from source using a CUDA Toolkit compatible with your installed driver.
+
+### CUDA 13 builds
+
+PyPI hosts CUDA 12 builds only. CUDA 13 builds for Linux and Windows are available on the [GitHub Releases](https://github.com/NVIDIA/warp/releases) page. Copy the wheel URL for your platform and pass it directly to pip:
+
+<CodeGroup>
+  ```bash Linux x86-64
+  pip install https://github.com/NVIDIA/warp/releases/download/v1.12.1/warp_lang-1.12.1+cu13-py3-none-manylinux_2_28_x86_64.whl
+  ```
+
+  ```bash Linux aarch64
+  pip install https://github.com/NVIDIA/warp/releases/download/v1.12.1/warp_lang-1.12.1+cu13-py3-none-manylinux_2_34_aarch64.whl
+  ```
+
+  ```bash Windows x86-64
+  pip install https://github.com/NVIDIA/warp/releases/download/v1.12.1/warp_lang-1.12.1+cu13-py3-none-win_amd64.whl
+  ```
+</CodeGroup>
+
+Use `--force-reinstall` if a previous version of Warp is already installed.
+
+## Optional dependencies
+
+The core `warp-lang` package only requires NumPy. Additional packages unlock specific features:
+
+| Package | Feature |
+|---|---|
+| `usd-core` / `usd-exchange` | USD renderer, some examples and tests |
+| `pyglet` | OpenGL renderer and interactive examples |
+| `torch` | PyTorch interoperability (`wp.from_torch`, `wp.to_torch`) |
+| `jax` | JAX interoperability (`warp.jax`) |
+| `paddlepaddle` | Paddle interoperability |
+| `nvtx` | NVTX profiling (`wp.ScopedTimer(use_nvtx=True)`) |
+| `psutil` | CPU memory queries (`wp.get_device("cpu").total_memory`) |
+
+## Running examples
+
+After installing with the `[examples]` extra, run any example from the `warp/examples` directory using the module syntax:
+
+```bash
+python -m warp.examples.core.example_dem
+python -m warp.examples.fem.example_diffusion_3d
+python -m warp.examples.optim.example_diffray
+```
+
+To browse all available examples and open their source directory:
+
+```bash
+python -m warp.examples.browse
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Write your first Warp kernel and simulate one million particles in 20 lines.
+  </Card>
+  <Card title="Kernels & Functions" icon="microchip" href="/concepts/kernels-and-functions">
+    Learn the kernel programming model, `@wp.kernel`, `wp.launch`, and user functions.
+  </Card>
+</CardGroup>

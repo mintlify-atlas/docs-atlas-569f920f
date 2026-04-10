@@ -1,0 +1,288 @@
+---
+title: "Warp Runtime Configuration Options"
+description: "Reference for all wp.config global settings, module-level options, and kernel decorator parameters controlling compilation and runtime behavior in NVIDIA Warp."
+---
+
+Warp provides a layered configuration system that controls compilation behavior, debugging, performance, and runtime verbosity. Settings exist at three scopes—global, module, and kernel—where a more-specific scope always takes precedence over a broader one.
+
+<Note>
+Some global settings only take effect if set **before** calling `wp.init()`. Check the individual setting descriptions below.
+</Note>
+
+## Global settings
+
+Global settings live on the `warp.config` module and can be read or written by direct attribute assignment.
+
+```python
+import warp as wp
+
+# Set before init() so the cache lands in a custom location
+wp.config.kernel_cache_dir = "/tmp/my_warp_cache"
+wp.config.mode = "debug"
+
+wp.init()
+
+# Settings that can be changed after init()
+wp.config.print_launches = True
+wp.config.verbose = True
+```
+
+### Compilation and code generation
+
+<ParamField path="mode" type="str" default='"release"'>
+  Compilation mode for Warp kernels. Set to `"debug"` to include debug symbols and disable optimizations, which makes it easier to identify runtime errors. Debug mode impacts performance. Overridable at the module level.
+</ParamField>
+
+<ParamField path="optimization_level" type="int | None" default="None">
+  Optimization level for kernel compilation (0–3). `None` uses target-specific defaults: `-O2` for CPU, `-O3` for CUDA. Higher levels increase compilation time but can improve runtime performance. Overridable at the module level.
+</ParamField>
+
+<ParamField path="cuda_output" type="str | None" default="None">
+  Preferred CUDA output format. One of `None` (auto-detect), `"ptx"`, or `"cubin"`. `None` lets Warp choose the best format for the active device.
+</ParamField>
+
+<ParamField path="ptx_target_arch" type="int | None" default="None">
+  Target architecture for PTX generation, e.g. `75` for compute capability 7.5. When `None`, Warp infers the architecture from the devices present in the system.
+</ParamField>
+
+<ParamField path="cuda_arch_suffix" type="str | None" default="None">
+  Controls the suffix appended to the `--gpu-architecture` flag passed to NVRTC. Accepted values are `None` (no suffix), `"a"` (architecture-specific features, requires sm_90+), or `"f"` (family-specific features, requires sm_100+ and CUDA 12.9+).
+</ParamField>
+
+<ParamField path="llvm_cuda" type="bool" default="False">
+  When `True`, uses the embedded Clang/LLVM compiler instead of NVRTC for CUDA kernel compilation. Useful for targets or workflows not covered by NVRTC.
+</ParamField>
+
+<ParamField path="cpu_compiler_flags" type="str | None" default="None">
+  Flags controlling CPU kernel compilation via the embedded Clang frontend. `None` (default) detects host CPU features at runtime, equivalent to `-march=native`. Set to `""` to compile for a generic CPU target. Changing this setting invalidates the kernel cache.
+
+  ```python
+  # Compile for the host CPU with vectorization disabled
+  wp.config.cpu_compiler_flags = "-march=native -fno-vectorize"
+  ```
+</ParamField>
+
+<ParamField path="lineinfo" type="bool" default="False">
+  Compiles CUDA modules with `--generate-line-info`, mapping device code back to source lines. Always enabled in `"debug"` mode. Overridable at the module level.
+</ParamField>
+
+<ParamField path="line_directives" type="bool" default="True">
+  When `True`, inserts `#line` directives in generated C++/CUDA code to map back to the original Python source file. Only meaningful when `lineinfo` is also `True`.
+</ParamField>
+
+<ParamField path="compile_time_trace" type="bool" default="False">
+  Generates Trace Event Format JSON files during module compilation (CUDA only, requires NVRTC from CUDA 12.8+). Open the output files in `chrome://tracing` or `edge://tracing` to visualize compilation timelines. Overridable at the module level.
+</ParamField>
+
+<ParamField path="use_precompiled_headers" type="bool" default="True">
+  Enables precompiled header support during kernel compilation, which reduces compile times for multi-module workloads.
+</ParamField>
+
+### Autodiff
+
+<ParamField path="enable_backward" type="bool" default="True">
+  Enables compilation of backward (gradient) passes for all kernels. Set to `False` globally to skip backward compilation when autodiff is not needed, reducing compile times. Overridable at the module and kernel levels.
+
+  ```python
+  # Disable backward passes for all modules in this process
+  wp.config.enable_backward = False
+  wp.init()
+  ```
+</ParamField>
+
+<ParamField path="verify_autograd_array_access" type="bool" default="False">
+  Emits warnings when a kernel overwrites an array in a way that may corrupt gradient computation. Useful for diagnosing subtle autodiff bugs.
+</ParamField>
+
+<ParamField path="enable_vector_component_overwrites" type="bool" default="False">
+  Allows multiple writes to individual components of vectors, matrices, and quaternions inside a kernel. Disabled by default because enabling it can significantly increase kernel compilation time.
+</ParamField>
+
+### Kernel cache
+
+<ParamField path="cache_kernels" type="bool" default="True">
+  Enables the on-disk kernel cache, so compiled kernels are reused across process restarts. Disable to force recompilation on every run.
+</ParamField>
+
+<ParamField path="kernel_cache_dir" type="str | None" default="None">
+  Base directory for the compiled kernel cache. Resolution order when `None`:
+  1. `WARP_CACHE_PATH` environment variable.
+  2. System user cache directory (via `appdirs.user_cache_directory`).
+
+  A version-specific subdirectory is automatically appended to prevent cache collisions between different Warp versions.
+
+  ```python
+  import os
+  import warp as wp
+
+  example_dir = os.path.dirname(os.path.realpath(__file__))
+  wp.config.kernel_cache_dir = os.path.join(example_dir, "tmp", "warpcache")
+
+  wp.init()
+  ```
+</ParamField>
+
+### Loop unrolling
+
+<ParamField path="max_unroll" type="int" default="16">
+  Maximum number of iterations Warp will automatically unroll for fixed-size loops. Loops with more iterations than this threshold are not unrolled.
+
+  <Warning>
+  `max_unroll` applies independently to each loop level. Nested loops with iterations below the threshold will each be fully unrolled, potentially generating very large kernels.
+  </Warning>
+
+  Overridable at the module level.
+</ParamField>
+
+### Tile memory
+
+<ParamField path="enable_mathdx_gemm" type="bool" default="True">
+  Uses libmathdx (cuBLASDx) for `wp.tile_matmul()` when available. Set to `False` to fall back to a scalar GEMM implementation, avoiding slow LTO compilation during development. Overridable at the module level.
+</ParamField>
+
+<ParamField path="enable_tiles_in_stack_memory" type="bool | None" default="True">
+  Allocates tile storage on the stack rather than in static memory for CPU kernels. `None` enables stack memory automatically on AArch64 platforms and disables it elsewhere. Set to `True` or `False` to override the default regardless of platform.
+</ParamField>
+
+### Debugging and verification
+
+<ParamField path="verify_fp" type="bool" default="False">
+  Checks all kernel inputs and outputs for non-finite values (NaN/Inf). Useful for catching numerical issues early, but has a significant performance overhead.
+</ParamField>
+
+<ParamField path="verify_cuda" type="bool" default="False">
+  Inserts CUDA error checks after every kernel launch. Cannot be used during CUDA graph capture. Impacts performance.
+</ParamField>
+
+### Logging and verbosity
+
+<ParamField path="verbose" type="bool" default="False">
+  Enables detailed logging during code generation and compilation, including the generated C++/CUDA source.
+</ParamField>
+
+<ParamField path="verbose_warnings" type="bool" default="False">
+  Extends warning messages with source location information.
+</ParamField>
+
+<ParamField path="quiet" type="bool" default="False">
+  Suppresses Warp's initialization banner and module load messages. Errors and warnings are unaffected.
+</ParamField>
+
+<ParamField path="print_launches" type="bool" default="False">
+  Logs each kernel launch with its dimensions, arguments, and target device. Impacts performance.
+
+  ```python
+  wp.config.print_launches = True
+  wp.launch(my_kernel, dim=1024, inputs=[arr])
+  # Prints: Launch: my_kernel dim=... device=cuda:0
+  ```
+</ParamField>
+
+### CUDA memory and devices
+
+<ParamField path="enable_mempools_at_init" type="bool" default="True">
+  Enables CUDA memory pools on all supported devices during `wp.init()`, which reduces allocation overhead for temporary buffers.
+</ParamField>
+
+<ParamField path="enable_graph_capture_module_load_by_default" type="bool" default="True">
+  Automatically loads all modules before beginning CUDA graph capture. Only relevant on systems with CUDA driver versions below 12.3.
+</ParamField>
+
+### Module loading
+
+<ParamField path="load_module_max_workers" type="int | None" default="0">
+  Default number of worker threads for `wp.load_module()` and `wp.force_load()`. `0` means serial loading. `None` lets Warp choose (currently `min(os.cpu_count(), 4)`).
+</ParamField>
+
+### Type system
+
+<ParamField path="legacy_scalar_return_types" type="bool" default="False">
+  When `True`, restores the pre-1.12 behavior where built-in functions and vector/matrix indexing return Python native types (`int`, `float`, `bool`) for all scalars. The default (`False`) returns Warp scalar types like `wp.float64` or `wp.int16` for non-native types.
+</ParamField>
+
+---
+
+## Module-level settings
+
+Module settings override the global defaults for all kernels compiled within a specific Python module. Change them with `wp.set_module_options()` and query them with `wp.get_module_options()`.
+
+```python
+import warp as wp
+
+# Disable backward passes for this entire module
+wp.set_module_options({"enable_backward": False})
+
+# Use fast (less accurate) math for CUDA kernels in this module
+wp.set_module_options({"fast_math": True})
+
+# Query current settings
+opts = wp.get_module_options()
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `mode` | `str \| None` | `None` | Override of `wp.config.mode`. `None` defers to the global setting at compile time. |
+| `optimization_level` | `int \| None` | `None` | Override of `wp.config.optimization_level`. |
+| `max_unroll` | `int` | Global | Override of `wp.config.max_unroll`. |
+| `enable_backward` | `bool` | Global | Override of `wp.config.enable_backward`. |
+| `fast_math` | `bool` | `False` | Compiles CUDA kernels with `--use_fast_math` for faster but less accurate floating-point operations. |
+| `fuse_fp` | `bool` | `True` | Allows fused floating-point operations (e.g., FMA). Disabling this ensures bit-identical results across kernels with different fusion opportunities. |
+| `lineinfo` | `bool` | Global | Override of `wp.config.lineinfo`. |
+| `compile_time_trace` | `bool` | Global | Override of `wp.config.compile_time_trace`. |
+| `cuda_output` | `str \| None` | `None` | Override of `wp.config.cuda_output`. |
+| `block_dim` | `int` | `256` | Number of CUDA threads per block for kernels in this module. |
+| `strip_hash` | `bool` | `False` | Avoids using a content-based hash to identify the module and its functions. |
+| `enable_mathdx_gemm` | `bool \| None` | `None` | Override of `wp.config.enable_mathdx_gemm`. |
+
+---
+
+## Kernel-level settings
+
+Pass settings as keyword arguments to the `@wp.kernel` decorator to override module and global defaults for a single kernel.
+
+```python
+@wp.kernel(enable_backward=False)
+def scale_squared(x: wp.array[float], y: wp.array[float]):
+    tid = wp.tid()
+    y[tid] = x[tid] ** 2.0
+
+
+@wp.kernel(module="unique")
+def isolated_kernel(a: wp.array[float], b: wp.array[float]):
+    # Registered in its own dedicated module
+    tid = wp.tid()
+    b[tid] = a[tid] + 1.0
+
+
+@wp.kernel(launch_bounds=(256, 1))
+def bounded_kernel(a: wp.array[float]):
+    # CUDA __launch_bounds__ set to maxThreadsPerBlock=256, minBlocksPerMultiprocessor=1
+    tid = wp.tid()
+    a[tid] = a[tid] * 2.0
+
+
+@wp.kernel(module_options={"fast_math": True}, module="unique")
+def fast_kernel(a: wp.array[float], b: wp.array[float]):
+    # fast_math applied to this kernel's unique module
+    tid = wp.tid()
+    b[tid] = a[tid] + 1.0
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `enable_backward` | `bool \| None` | `None` | If `False`, skips backward pass generation for this kernel. `None` inherits from the module or global setting. |
+| `module` | `Module \| "unique" \| str` | `None` | Controls which module the kernel belongs to. `"unique"` creates a new module named after the kernel (with a hash suffix). A plain string registers the kernel in a named module. `None` infers from the function's Python module. |
+| `launch_bounds` | `int \| tuple` | `None` | CUDA `__launch_bounds__` attribute. Can be an `int` (`maxThreadsPerBlock`) or a tuple of 1–2 ints `(maxThreadsPerBlock, minBlocksPerMultiprocessor)`. Only applies to CUDA kernels. The `block_dim` in `wp.launch()` must not exceed `maxThreadsPerBlock`. |
+| `module_options` | `dict` | `None` | Inline module-level compilation options applied to the kernel's module. Requires `module="unique"`; raises `ValueError` otherwise. |
+
+---
+
+## Setting precedence
+
+Settings resolve in this order, with more specific scopes winning:
+
+```
+Kernel-level > Module-level > Global (wp.config)
+```
+
+For example, if `wp.config.enable_backward = True` globally but a module sets `{"enable_backward": False}` and a specific kernel decorates with `@wp.kernel(enable_backward=True)`, that kernel will have its backward pass compiled even though the module-level setting would otherwise suppress it.

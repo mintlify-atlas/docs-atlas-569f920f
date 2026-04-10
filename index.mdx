@@ -1,97 +1,81 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "NVIDIA Warp: GPU-Accelerated Python for Simulation"
+description: "NVIDIA Warp JIT-compiles Python functions to high-performance GPU/CPU kernels for simulation, robotics, and differentiable ML pipelines."
 ---
 
-## Setting up
+NVIDIA Warp is a Python framework that takes regular Python functions and JIT-compiles them to efficient kernel code that runs on the CPU or GPU. With built-in support for automatic differentiation, spatial data structures, and interoperability with PyTorch and JAX, Warp is designed for high-performance simulation, geometry processing, robotics, and machine learning.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Install Warp via pip or conda. Supports Python 3.10+, Windows, Linux, and macOS.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Write your first GPU kernel and simulate one million particles in under 20 lines of Python.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Kernels & Functions" icon="microchip" href="/concepts/kernels-and-functions">
+    Learn how Warp JIT-compiles Python into GPU kernels with the `@wp.kernel` decorator.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Automatic Differentiation" icon="chart-line" href="/concepts/differentiability">
+    Use `wp.Tape` to record forward passes and compute gradients for ML pipelines.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Warp?
 
-Everything you need to create world-class documentation.
+Warp removes the barrier between Python research code and high-performance GPU computation. You write plain Python, and Warp compiles it to optimized CUDA or CPU code at runtime — no CUDA C++ required.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Arrays & Types" icon="cube" href="/concepts/arrays-and-types">
+    Multi-dimensional arrays, vectors, matrices, quaternions, and spatial transforms.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Device Management" icon="server" href="/concepts/devices">
+    Manage CPU and multi-GPU workloads with simple device selectors and scoped contexts.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="PyTorch & JAX Interop" icon="shuffle" href="/interop/pytorch-jax">
+    Pass tensors between Warp and PyTorch or JAX with zero-copy interoperability.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="FEM & Sparse Solvers" icon="wave-square" href="/interop/sparse-fem">
+    High-level finite element and sparse linear algebra modules for physics simulation.
   </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Get started in minutes
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Install Warp">
+    ```bash
+    pip install warp-lang
+    ```
+  </Step>
+  <Step title="Write a kernel">
+    ```python
+    import warp as wp
+
+    @wp.kernel
+    def scale(x: wp.array(dtype=float), s: float):
+        i = wp.tid()
+        x[i] = x[i] * s
+    ```
+  </Step>
+  <Step title="Launch on the GPU">
+    ```python
+    arr = wp.array([1.0, 2.0, 3.0], dtype=float, device="cuda")
+    wp.launch(scale, dim=len(arr), inputs=[arr, 2.0])
+    print(arr.numpy())  # [2. 4. 6.]
+    ```
+  </Step>
+</Steps>
+
+## Explore the API
+
+<CardGroup cols={3}>
+  <Card title="Core API" icon="code" href="/api/warp">
+    Kernel decorators, launch, arrays, and device management.
+  </Card>
+  <Card title="Built-ins" icon="function" href="/api/builtins">
+    Math, geometry, and spatial functions available inside kernels.
+  </Card>
+  <Card title="FEM Module" icon="grid" href="/api/fem">
+    Finite element spaces, geometry, and integration utilities.
+  </Card>
+</CardGroup>

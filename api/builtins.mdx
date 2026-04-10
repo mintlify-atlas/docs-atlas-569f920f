@@ -1,0 +1,575 @@
+---
+title: "Built-in Functions for Warp Kernels"
+description: "Reference for all built-in math, geometry, atomic, random, and spatial query functions available inside @wp.kernel and @wp.func in NVIDIA Warp."
+keywords: ["warp", "builtins", "kernel", "math", "vector", "quaternion", "atomic", "random", "noise", "spatial query"]
+---
+
+NVIDIA Warp provides a comprehensive library of built-in functions available inside `@wp.kernel` and `@wp.func`-decorated code. These functions compile to native CUDA or CPU intrinsics. They cannot be called as regular Python functions from host code unless otherwise noted.
+
+<Note>
+  Built-in functions operate on Warp types. Type overloading is resolved at compile time based on argument types — many functions have variants for scalars, vectors, matrices, and quaternions.
+</Note>
+
+---
+
+## Thread indexing
+
+### `wp.tid()`
+
+```python
+wp.tid() -> int | tuple[int, ...]
+```
+
+Query the current thread's index within the kernel launch grid. The return type depends on how many values you unpack:
+
+```python
+@wp.kernel
+def kernel_1d(arr: wp.array(dtype=float)):
+    i = wp.tid()              # returns int (1D)
+    arr[i] = 0.0
+
+@wp.kernel
+def kernel_2d(arr: wp.array2d(dtype=float)):
+    i, j = wp.tid()           # returns (int, int)
+    arr[i, j] = 0.0
+
+@wp.kernel
+def kernel_3d(vol: wp.array3d(dtype=float)):
+    i, j, k = wp.tid()        # returns (int, int, int)
+    vol[i, j, k] = 0.0
+
+@wp.kernel
+def kernel_4d(data: wp.array4d(dtype=float)):
+    i, j, k, l = wp.tid()    # returns (int, int, int, int)
+    data[i, j, k, l] = 0.0
+```
+
+<Note>
+  `wp.tid()` may only be called from `@wp.kernel`, not from `@wp.func` device functions.
+</Note>
+
+### `wp.block_dim()`
+
+```python
+wp.block_dim() -> int
+```
+
+Return the number of threads in the current CUDA thread block. Always returns 1 on CPU.
+
+---
+
+## Scalar math
+
+All scalar math functions accept and return `Scalar` (any integer or float type), unless otherwise noted. Float-only functions are marked with `Float`.
+
+<AccordionGroup>
+  <Accordion title="Arithmetic and comparison">
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.min` | `(a: Scalar, b: Scalar) -> Scalar` | Minimum of two scalars |
+| `wp.max` | `(a: Scalar, b: Scalar) -> Scalar` | Maximum of two scalars |
+| `wp.clamp` | `(x: Scalar, low: Scalar, high: Scalar) -> Scalar` | Clamp `x` to `[low, high]` |
+| `wp.abs` | `(x: Scalar) -> Scalar` | Absolute value |
+| `wp.sign` | `(x: Scalar) -> Scalar` | Returns -1 if `x < 0`, else 1 |
+| `wp.step` | `(x: Scalar) -> Scalar` | Returns 1.0 if `x < 0`, else 0.0 |
+| `wp.nonzero` | `(x: Scalar) -> Scalar` | Returns 1.0 if `x != 0`, else 0.0 |
+
+```python
+@wp.kernel
+def clamp_kernel(arr: wp.array(dtype=float)):
+    i = wp.tid()
+    arr[i] = wp.clamp(arr[i], 0.0, 1.0)
+```
+
+  </Accordion>
+
+  <Accordion title="Trigonometry">
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.sin` | `(x: Float) -> Float` | Sine of `x` (radians) |
+| `wp.cos` | `(x: Float) -> Float` | Cosine of `x` (radians) |
+| `wp.tan` | `(x: Float) -> Float` | Tangent of `x` (radians) |
+| `wp.asin` | `(x: Float) -> Float` | Arcsine, inputs clamped to [-1, 1] |
+| `wp.acos` | `(x: Float) -> Float` | Arccosine, inputs clamped to [-1, 1] |
+| `wp.atan` | `(x: Float) -> Float` | Arctangent |
+| `wp.atan2` | `(y: Float, x: Float) -> Float` | Two-argument arctangent |
+| `wp.sinh` | `(x: Float) -> Float` | Hyperbolic sine |
+| `wp.cosh` | `(x: Float) -> Float` | Hyperbolic cosine |
+| `wp.tanh` | `(x: Float) -> Float` | Hyperbolic tangent |
+| `wp.degrees` | `(x: Float) -> Float` | Radians to degrees |
+| `wp.radians` | `(x: Float) -> Float` | Degrees to radians |
+
+  </Accordion>
+
+  <Accordion title="Exponential and logarithm">
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.sqrt` | `(x: Float) -> Float` | Square root (x ≥ 0) |
+| `wp.cbrt` | `(x: Float) -> Float` | Cube root |
+| `wp.pow` | `(x: Float, y: Float) -> Float` | `x` raised to power `y` |
+| `wp.exp` | `(x: Float) -> Float` | eˣ |
+| `wp.log` | `(x: Float) -> Float` | Natural logarithm (x > 0) |
+| `wp.log2` | `(x: Float) -> Float` | Base-2 logarithm (x > 0) |
+| `wp.log10` | `(x: Float) -> Float` | Base-10 logarithm (x > 0) |
+| `wp.erf` | `(x: Float) -> Float` | Error function |
+| `wp.erfc` | `(x: Float) -> Float` | Complementary error function |
+| `wp.erfinv` | `(x: Float) -> Float` | Inverse error function |
+| `wp.erfcinv` | `(x: Float) -> Float` | Inverse complementary error function |
+
+  </Accordion>
+
+  <Accordion title="Rounding">
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.round` | `(x: Float) -> Float` | Round to nearest integer, ties away from zero |
+| `wp.rint` | `(x: Float) -> Float` | Round to nearest even integer (faster than `round`) |
+| `wp.floor` | `(x: Float) -> Float` | Largest integer ≤ `x` |
+| `wp.ceil` | `(x: Float) -> Float` | Smallest integer ≥ `x` |
+| `wp.trunc` | `(x: Float) -> Float` | Truncate toward zero |
+| `wp.frac` | `(x: Float) -> Float` | Fractional part (`x - trunc(x)`) |
+
+  </Accordion>
+
+  <Accordion title="Floating-point predicates">
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.isfinite` | `(a: Float) -> bool` | `True` if finite |
+| `wp.isnan` | `(a: Float) -> bool` | `True` if NaN |
+| `wp.isinf` | `(a: Float) -> bool` | `True` if ±infinity |
+
+These also accept vector, quaternion, and matrix arguments, returning `bool` for the whole value.
+
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Vector math
+
+All vector functions work on any `vec2`, `vec3`, or `vec4` type. Functions that require floating-point components are marked with `Float`.
+
+<AccordionGroup>
+  <Accordion title="Dot product, cross product, and outer product">
+
+```python
+# Dot product
+d = wp.dot(a, b)            # scalar
+
+# Cross product (vec3 only)
+c = wp.cross(a, b)          # vec3
+
+# Outer product
+M = wp.outer(a, b)          # matrix of shape (len(a), len(b))
+
+# Skew-symmetric matrix from a vec3
+S = wp.skew(a)              # mat33
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.dot` | `(a: vecN, b: vecN) -> Scalar` | Dot product |
+| `wp.cross` | `(a: vec3, b: vec3) -> vec3` | Cross product |
+| `wp.outer` | `(a: vecN, b: vecM) -> mat[N,M]` | Outer product `a * bᵀ` |
+| `wp.skew` | `(vec: vec3) -> mat33` | Skew-symmetric matrix |
+
+  </Accordion>
+
+  <Accordion title="Length and normalization">
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.length` | `(a: vecN[Float]) -> Float` | Euclidean length |
+| `wp.length_sq` | `(a: vecN) -> Scalar` | Squared length |
+| `wp.normalize` | `(a: vecN[Float]) -> vecN` | Unit vector (returns zero vector if `length(a) == 0`) |
+
+```python
+@wp.kernel
+def normalize_kernel(vecs: wp.array(dtype=wp.vec3), out: wp.array(dtype=wp.vec3)):
+    i = wp.tid()
+    out[i] = wp.normalize(vecs[i])
+```
+
+  </Accordion>
+
+  <Accordion title="Component-wise operations">
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.min(a, b)` | `(vecN, vecN) -> vecN` | Element-wise minimum |
+| `wp.max(a, b)` | `(vecN, vecN) -> vecN` | Element-wise maximum |
+| `wp.min(a)` | `(vecN) -> Scalar` | Minimum element |
+| `wp.max(a)` | `(vecN) -> Scalar` | Maximum element |
+| `wp.argmin` | `(a: vecN) -> uint32` | Index of minimum element |
+| `wp.argmax` | `(a: vecN) -> uint32` | Index of maximum element |
+| `wp.abs` | `(x: vecN) -> vecN` | Element-wise absolute value |
+| `wp.sign` | `(x: vecN) -> vecN` | Element-wise sign |
+| `wp.cw_mul` | `(a: vecN, b: vecN) -> vecN` | Component-wise multiply |
+| `wp.cw_div` | `(a: vecN, b: vecN) -> vecN` | Component-wise divide |
+
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Matrix math
+
+<AccordionGroup>
+  <Accordion title="Matrix operations">
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.transpose` | `(a: mat[R,C]) -> mat[C,R]` | Matrix transpose |
+| `wp.inverse` | `(a: mat[N,N][Float]) -> mat[N,N]` | Matrix inverse (2×2, 3×3, 4×4) |
+| `wp.determinant` | `(a: mat[N,N][Float]) -> Float` | Determinant (2×2, 3×3, 4×4) |
+| `wp.trace` | `(a: mat[N,N]) -> Scalar` | Sum of diagonal elements |
+| `wp.diag` | `(vec: vecN) -> mat[N,N]` | Diagonal matrix from vector |
+| `wp.get_diag` | `(mat: mat[N,N]) -> vecN` | Extract diagonal as vector |
+| `wp.ddot` | `(a: mat, b: mat) -> Scalar` | Double dot (Frobenius inner) product |
+| `wp.cw_mul` | `(a: mat, b: mat) -> mat` | Element-wise multiply |
+| `wp.cw_div` | `(a: mat, b: mat) -> mat` | Element-wise divide |
+
+```python
+@wp.kernel
+def invert_matrices(
+    mats: wp.array(dtype=wp.mat33),
+    inv: wp.array(dtype=wp.mat33),
+):
+    i = wp.tid()
+    inv[i] = wp.inverse(mats[i])
+```
+
+  </Accordion>
+
+  <Accordion title="Matrix-vector multiply">
+
+Standard Python `*` and `@` operators work on matrix and vector types inside kernels:
+
+```python
+@wp.kernel
+def transform_points(
+    M: wp.mat44,
+    pts: wp.array(dtype=wp.vec4),
+    out: wp.array(dtype=wp.vec4),
+):
+    i = wp.tid()
+    out[i] = M * pts[i]
+```
+
+Use `wp.transform_point` and `wp.transform_vector` for homogeneous transforms (see Transformation functions below).
+
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Quaternion operations
+
+Quaternions are stored as `(x, y, z, w)` with the scalar part last. All quaternion functions operate on `wp.quat`, `wp.quatf`, `wp.quatd`, or `wp.quath`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.quat_identity` | `(dtype=Float) -> quat` | Identity quaternion `(0, 0, 0, 1)` |
+| `wp.quat_from_axis_angle` | `(axis: vec3, angle: Float) -> quat` | Rotation of `angle` radians around `axis` |
+| `wp.quat_to_axis_angle` | `(q: quat) -> (vec3, Float)` | Decompose into axis and angle |
+| `wp.quat_from_matrix` | `(mat: mat33) -> quat` | Quaternion from rotation matrix |
+| `wp.quat_to_matrix` | `(q: quat) -> mat33` | 3×3 rotation matrix from quaternion |
+| `wp.quat_rpy` | `(roll, pitch, yaw: Float) -> quat` | Quaternion from Euler angles (radians) |
+| `wp.quat_inverse` | `(q: quat) -> quat` | Conjugate (inverse for unit quaternions) |
+| `wp.quat_rotate` | `(q: quat, v: vec3) -> vec3` | Rotate a vector by `q` |
+| `wp.quat_rotate_inv` | `(q: quat, v: vec3) -> vec3` | Rotate a vector by the inverse of `q` |
+| `wp.quat_slerp` | `(a: quat, b: quat, t: Float) -> quat` | Spherical linear interpolation |
+| `wp.dot` | `(a: quat, b: quat) -> Float` | Quaternion dot product |
+| `wp.length` | `(a: quat) -> Float` | Quaternion length |
+| `wp.normalize` | `(a: quat) -> quat` | Normalize quaternion |
+
+```python
+@wp.kernel
+def rotate_vectors(
+    quats: wp.array(dtype=wp.quat),
+    vecs: wp.array(dtype=wp.vec3),
+    out: wp.array(dtype=wp.vec3),
+):
+    i = wp.tid()
+    out[i] = wp.quat_rotate(quats[i], vecs[i])
+```
+
+---
+
+## Transformation operations
+
+Transformations combine a translation (vec3) and a rotation (quaternion) into a rigid-body transform.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.transform_identity` | `(dtype=Float) -> transform` | Identity transform |
+| `wp.transform_get_translation` | `(xform: transform) -> vec3` | Extract translation |
+| `wp.transform_get_rotation` | `(xform: transform) -> quat` | Extract rotation quaternion |
+| `wp.transform_set_translation` | `(xform: transform, p: vec3)` | Set translation in-place |
+| `wp.transform_set_rotation` | `(xform: transform, q: quat)` | Set rotation in-place |
+| `wp.transform_multiply` | `(a: transform, b: transform) -> transform` | Compose two transforms |
+| `wp.transform_point` | `(xform: transform, p: vec3) -> vec3` | Apply transform to a point (w=1) |
+| `wp.transform_vector` | `(xform: transform, v: vec3) -> vec3` | Apply transform to a vector (w=0) |
+| `wp.transform_inverse` | `(xform: transform) -> transform` | Inverse of a rigid transform |
+| `wp.transform_point` | `(mat: mat44, p: vec3) -> vec3` | Apply 4×4 matrix to a point |
+| `wp.transform_vector` | `(mat: mat44, v: vec3) -> vec3` | Apply 4×4 matrix to a vector |
+
+```python
+@wp.kernel
+def compose_transforms(
+    a: wp.array(dtype=wp.transform),
+    b: wp.array(dtype=wp.transform),
+    out: wp.array(dtype=wp.transform),
+):
+    i = wp.tid()
+    out[i] = wp.transform_multiply(a[i], b[i])
+```
+
+---
+
+## Atomic operations
+
+Atomic operations provide thread-safe read-modify-write on array elements. They work on 1D through 4D arrays indexed by integer indices. Valid dtypes are `int32`, `uint32`, `int64`, `uint64`, `float32`, and `float64` (availability varies by operation).
+
+<Note>
+  Atomic operations are serialized per-element, so use them sparingly in performance-critical code. For vector and matrix dtypes, atomicity is per component, not per element.
+</Note>
+
+| Function | Description |
+|----------|-------------|
+| `wp.atomic_add(arr, i, value)` | Add `value` to `arr[i]` and return the old value. Also triggered by `arr[i] += value`. |
+| `wp.atomic_sub(arr, i, value)` | Subtract `value` from `arr[i]` and return the old value. Also triggered by `arr[i] -= value`. |
+| `wp.atomic_min(arr, i, value)` | Atomically compute `min(arr[i], value)`, store, and return the old value. |
+| `wp.atomic_max(arr, i, value)` | Atomically compute `max(arr[i], value)`, store, and return the old value. |
+| `wp.atomic_cas(arr, i, compare, value)` | Compare-and-swap: if `arr[i] == compare`, store `value`. Returns old value. |
+| `wp.atomic_exch(arr, i, value)` | Atomically exchange `arr[i]` with `value` and return the old value. |
+| `wp.atomic_and(arr, i, value)` | Bitwise AND (integer types only). |
+| `wp.atomic_or(arr, i, value)` | Bitwise OR (integer types only). |
+
+Multi-dimensional variants use additional index arguments (`i, j`, `i, j, k`, `i, j, k, l`).
+
+```python
+@wp.kernel
+def histogram(values: wp.array(dtype=int), counts: wp.array(dtype=int)):
+    i = wp.tid()
+    bucket = values[i]
+    wp.atomic_add(counts, bucket, 1)
+```
+
+---
+
+## Spatial queries
+
+Warp provides built-in functions for querying spatial data structures inside kernels. These require a `wp.Bvh`, `wp.Mesh`, or `wp.HashGrid` object to be created on the host first.
+
+### BVH queries
+
+```python
+# AABB query: iterate over all bounds overlapping [low, high]
+query = wp.bvh_query_aabb(bvh.id, low, high)
+index = int(0)
+while wp.bvh_query_next(query, index):
+    # process bounds[index]
+    ...
+
+# Ray query: iterate over all bounds intersecting a ray
+query = wp.bvh_query_ray(bvh.id, start, dir)
+index = int(0)
+while wp.bvh_query_next(query, index):
+    ...
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.bvh_query_aabb` | `(id: uint64, low: vec3, high: vec3) -> BvhQuery` | AABB overlap query |
+| `wp.bvh_query_ray` | `(id: uint64, start: vec3, dir: vec3) -> BvhQuery` | Ray intersection query |
+| `wp.bvh_query_next` | `(query: BvhQuery, index: int, max_dist: float) -> bool` | Advance to next result; `index` is updated |
+
+### Mesh queries
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.mesh_query_point` | `(id: uint64, point: vec3, max_dist: float) -> MeshQueryPoint` | Closest point on mesh to `point` |
+| `wp.mesh_query_ray` | `(id: uint64, start: vec3, dir: vec3, max_t: float) -> MeshQueryRay` | First ray-triangle intersection |
+| `wp.mesh_query_point_sign_normal` | `(id: uint64, point: vec3, max_dist: float) -> MeshQueryPoint` | Closest point with inside/outside sign via normal |
+| `wp.mesh_query_point_sign_winding_number` | `(id: uint64, point: vec3, max_dist: float) -> MeshQueryPoint` | Sign via winding number (watertight meshes) |
+
+```python
+@wp.kernel
+def find_closest(
+    mesh_id: wp.uint64,
+    query_pts: wp.array(dtype=wp.vec3),
+    closest: wp.array(dtype=wp.vec3),
+):
+    i = wp.tid()
+    q = wp.mesh_query_point(mesh_id, query_pts[i], max_dist=1e6)
+    if q.result:
+        closest[i] = wp.mesh_eval_position(mesh_id, q.face, q.u, q.v)
+```
+
+### Hash grid queries
+
+```python
+@wp.kernel
+def neighbor_search(
+    grid_id: wp.uint64,
+    points: wp.array(dtype=wp.vec3),
+    radius: float,
+):
+    i = wp.tid()
+    query = wp.hash_grid_query(grid_id, points[i], radius)
+    neighbor = int(0)
+    while wp.hash_grid_query_next(query, neighbor):
+        # process neighbor
+        ...
+```
+
+---
+
+## Random number generation
+
+Warp uses a stateful per-thread random number generator. The state (`uint32`) is passed explicitly so that random sequences are reproducible and independent across threads.
+
+### Initializing the RNG state
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.rand_init` | `(seed: int) -> uint32` | Initialize RNG from a seed |
+| `wp.rand_init` | `(seed: int, offset: int) -> uint32` | Initialize with a seed and per-thread offset |
+
+```python
+@wp.kernel
+def random_kernel(seed: int, out: wp.array(dtype=float)):
+    i = wp.tid()
+    rng = wp.rand_init(seed, i)   # unique state per thread
+    out[i] = wp.randf(rng)
+```
+
+### Sampling functions
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.randf` | `(state: uint32) -> float` | Uniform float in [0, 1) |
+| `wp.randf` | `(state: uint32, low: float, high: float) -> float` | Uniform float in [low, high) |
+| `wp.randi` | `(state: uint32) -> int` | Uniform integer in [-2³¹, 2³¹) |
+| `wp.randi` | `(state: uint32, low: int, high: int) -> int` | Uniform integer in [low, high) |
+| `wp.randu` | `(state: uint32) -> uint32` | Uniform unsigned integer |
+| `wp.randn` | `(state: uint32) -> float` | Normal (Gaussian) sample, mean=0, variance=1 |
+| `wp.sample_triangle` | `(state: uint32) -> vec2` | Barycentric coordinates on a triangle |
+| `wp.sample_unit_ring` | `(state: uint32) -> vec2` | Point on unit circle (xy plane) |
+| `wp.sample_unit_disk` | `(state: uint32) -> vec2` | Point in unit disk |
+| `wp.sample_unit_sphere_surface` | `(state: uint32) -> vec3` | Point on unit sphere surface |
+| `wp.sample_unit_sphere` | `(state: uint32) -> vec3` | Point inside unit sphere |
+
+### Noise functions
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wp.noise` | `(state: uint32, x: float) -> float` | Non-periodic Perlin-style 1D noise |
+| `wp.noise` | `(state: uint32, xy: vec2) -> float` | 2D noise |
+| `wp.noise` | `(state: uint32, xyz: vec3) -> float` | 3D noise |
+| `wp.noise` | `(state: uint32, xyzt: vec4) -> float` | 4D noise |
+| `wp.pnoise` | `(state: uint32, x: float, px: int) -> float` | Periodic Perlin 1D noise, period `px` |
+| `wp.pnoise` | `(state: uint32, xy: vec2, px, py: int) -> float` | Periodic 2D noise |
+| `wp.pnoise` | `(state: uint32, xyz: vec3, px, py, pz: int) -> float` | Periodic 3D noise |
+| `wp.curlnoise` | `(state: uint32, xy: vec2, octaves, lacunarity, gain) -> vec2` | Divergence-free 2D curl noise |
+| `wp.curlnoise` | `(state: uint32, xyz: vec3, octaves, lacunarity, gain) -> vec3` | Divergence-free 3D curl noise |
+
+```python
+@wp.kernel
+def gen_noise(seed: int, coords: wp.array(dtype=wp.vec3), out: wp.array(dtype=float)):
+    i = wp.tid()
+    rng = wp.rand_init(seed)
+    out[i] = wp.noise(rng, coords[i])
+```
+
+---
+
+## Utility functions
+
+### `wp.print(value)`
+
+```python
+wp.print(value: Any) -> None
+```
+
+Print a Warp scalar, vector, matrix, or other value to stdout from inside a kernel. Useful for debugging.
+
+```python
+@wp.kernel
+def debug_kernel(arr: wp.array(dtype=wp.vec3)):
+    i = wp.tid()
+    if i == 0:
+        wp.print(arr[i])
+```
+
+<Note>
+  `wp.print` serializes GPU output and can significantly slow down kernel execution. Use it only for debugging, not production code.
+</Note>
+
+### `wp.printf(fmt, *args)`
+
+```python
+wp.printf(fmt: str, *args) -> None
+```
+
+C-style formatted printing from inside kernels. `fmt` must be a compile-time string literal.
+
+```python
+@wp.kernel
+def debug_index():
+    i = wp.tid()
+    wp.printf("thread %d\n", i)
+```
+
+### `wp.expect_eq(a, b)`
+
+Assert that two values are equal inside a kernel. Triggers a runtime error if they differ. Useful for kernel-level unit tests.
+
+### `wp.breakpoint()`
+
+Trigger a debugger breakpoint inside a kernel (GPU debugging tools required).
+
+---
+
+## Complete kernel example
+
+```python
+import warp as wp
+import numpy as np
+
+@wp.kernel
+def particle_update(
+    pos: wp.array(dtype=wp.vec3),
+    vel: wp.array(dtype=wp.vec3),
+    forces: wp.array(dtype=wp.vec3),
+    mass: wp.array(dtype=float),
+    dt: float,
+):
+    i = wp.tid()
+
+    # Semi-implicit Euler integration
+    f = forces[i]
+    m = mass[i]
+    v = vel[i] + (f / m) * dt
+    p = pos[i] + v * dt
+
+    vel[i] = v
+    pos[i] = p
+
+n = 10000
+pos = wp.zeros(n, dtype=wp.vec3, device="cuda")
+vel = wp.array(np.random.randn(n, 3).astype(np.float32), dtype=wp.vec3, device="cuda")
+forces = wp.full(n, wp.vec3(0.0, -9.81, 0.0), dtype=wp.vec3, device="cuda")
+mass = wp.ones(n, dtype=float, device="cuda")
+
+for _ in range(100):
+    wp.launch(particle_update, dim=n, inputs=[pos, vel, forces, mass, 0.01], device="cuda")
+
+wp.synchronize_device("cuda")
+print(pos.numpy()[:5])
+```

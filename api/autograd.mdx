@@ -1,0 +1,309 @@
+---
+title: "warp.autograd: Advanced Autodiff Utilities"
+description: "API reference for warp.autograd, NVIDIA Warp's toolkit for verifying automatic differentiation via Jacobian comparison and gradient checks."
+---
+
+The `warp.autograd` module in NVIDIA Warp provides utility functions for debugging and verifying Warp's automatic differentiation engine. Typical workflows compute Jacobian matrices using both autodiff and finite differences, compare them to confirm gradient correctness, and optionally visualize discrepancies. This is useful when writing custom kernels with hand-coded adjoints or when investigating gradient bugs.
+
+<Note>
+  `warp.autograd` must be explicitly imported: `import warp.autograd`
+</Note>
+
+## Quick start
+
+```python
+import warp as wp
+import warp.autograd
+
+@wp.kernel
+def scale_kernel(
+    x: wp.array(dtype=float),
+    scale: float,
+    out: wp.array(dtype=float),
+):
+    i = wp.tid()
+    out[i] = x[i] * scale
+
+x = wp.array([1.0, 2.0, 3.0], dtype=float, device="cuda", requires_grad=True)
+out = wp.zeros(3, dtype=float, device="cuda", requires_grad=True)
+
+passed = warp.autograd.gradcheck(
+    scale_kernel,
+    dim=3,
+    inputs=[x, 2.0],
+    outputs=[out],
+)
+# Prints a summary table and returns True if gradients match
+```
+
+---
+
+## gradcheck()
+
+Check whether the autodiff gradient of a Warp kernel (or any callable) matches finite differences.
+
+The check passes if, for all input/output pairs, there are no NaN values in the AD gradient and the following condition holds element-wise:
+
+```
+|∇_AD - ∇_FD| ≤ atol + rtol × |∇_FD|
+```
+
+```python
+warp.autograd.gradcheck(
+    function: wp.Kernel | Callable,
+    dim: tuple[int] | None = None,
+    inputs: Sequence | None = None,
+    outputs: Sequence | None = None,
+    *,
+    eps: float = 1e-4,
+    atol: float = 1e-3,
+    rtol: float = 1e-2,
+    raise_exception: bool = True,
+    input_output_mask: list[tuple] | None = None,
+    device: wp.DeviceLike = None,
+    max_blocks: int = 0,
+    block_dim: int = 256,
+    max_inputs_per_var: int = -1,
+    max_outputs_per_var: int = -1,
+    plot_relative_error: bool = False,
+    plot_absolute_error: bool = False,
+    show_summary: bool = True,
+) -> bool
+```
+
+<ParamField path="function" type="wp.Kernel | Callable" required>
+  A Warp kernel decorated with `@wp.kernel`, or any Python function that internally launches Warp kernels.
+</ParamField>
+<ParamField path="dim" type="tuple[int]">
+  Kernel launch dimensions. Required when `function` is a Warp kernel.
+</ParamField>
+<ParamField path="inputs" type="Sequence" required>
+  List of input arrays (and scalar values) passed to `function`.
+</ParamField>
+<ParamField path="outputs" type="Sequence">
+  List of output arrays. Required for Warp kernels.
+</ParamField>
+<ParamField path="eps" type="float">
+  Step size for finite differences. Smaller values increase accuracy at the cost of numerical noise.
+</ParamField>
+<ParamField path="atol" type="float">
+  Absolute tolerance for the element-wise gradient check.
+</ParamField>
+<ParamField path="rtol" type="float">
+  Relative tolerance for the element-wise gradient check.
+</ParamField>
+<ParamField path="raise_exception" type="bool">
+  If `True` (default), raises `ValueError` on failure instead of just returning `False`.
+</ParamField>
+<ParamField path="input_output_mask" type="list[tuple]">
+  Restrict the check to specific input–output pairs. Each element is a tuple of `(input_id, output_id)` where IDs can be integer indices or argument name strings. If `None`, all pairs are checked.
+</ParamField>
+<ParamField path="max_inputs_per_var" type="int">
+  Limit the number of input dimensions evaluated per variable. Use `-1` (default) to check all.
+</ParamField>
+<ParamField path="max_outputs_per_var" type="int">
+  Limit the number of output dimensions evaluated per variable. Use `-1` (default) to check all.
+</ParamField>
+<ParamField path="plot_relative_error" type="bool">
+  Visualize the relative error matrix using `matplotlib`.
+</ParamField>
+<ParamField path="show_summary" type="bool">
+  Print a formatted summary table with max absolute/relative errors per input–output pair.
+</ParamField>
+
+<ResponseField name="return" type="bool">
+  `True` if the gradient check passes for all input–output pairs, `False` otherwise.
+</ResponseField>
+
+<Note>
+  Only `wp.array` arguments with `requires_grad=True` are included in the Jacobian computation. Struct arguments are not yet supported.
+  Input arguments must appear before output arguments in the kernel signature.
+</Note>
+
+---
+
+## gradcheck_tape()
+
+Check all kernels recorded on a `wp.Tape` against finite differences.
+
+```python
+warp.autograd.gradcheck_tape(
+    tape: wp.Tape,
+    *,
+    eps: float = 1e-4,
+    atol: float = 1e-3,
+    rtol: float = 1e-2,
+    raise_exception: bool = True,
+    input_output_masks: dict[str, list[tuple]] | None = None,
+    blacklist_kernels: list[str] | None = None,
+    whitelist_kernels: list[str] | None = None,
+    max_inputs_per_var: int = -1,
+    max_outputs_per_var: int = -1,
+    plot_relative_error: bool = False,
+    plot_absolute_error: bool = False,
+    show_summary: bool = True,
+    reverse_launches: bool = False,
+    skip_to_launch_index: int = 0,
+) -> bool
+```
+
+<ParamField path="tape" type="wp.Tape" required>
+  A recorded Warp tape. Only kernels recorded directly on the tape are checked; functions added via `tape.record_func()` are skipped.
+</ParamField>
+<ParamField path="input_output_masks" type="dict[str, list[tuple]]">
+  Per-kernel masks restricting which input–output pairs to check. Keys are kernel key strings.
+</ParamField>
+<ParamField path="blacklist_kernels" type="list[str]">
+  Kernel key strings to exclude from checking.
+</ParamField>
+<ParamField path="whitelist_kernels" type="list[str]">
+  If non-empty, only check kernels whose keys appear in this list.
+</ParamField>
+<ParamField path="reverse_launches" type="bool">
+  Iterate over tape launches in reverse order.
+</ParamField>
+
+<ResponseField name="return" type="bool">
+  `True` if all checked kernels pass, `False` otherwise.
+</ResponseField>
+
+```python
+import warp as wp
+import warp.autograd
+
+@wp.kernel
+def add_kernel(a: wp.array(dtype=float), b: wp.array(dtype=float), c: wp.array(dtype=float)):
+    i = wp.tid()
+    c[i] = a[i] + b[i]
+
+a = wp.array([1.0, 2.0], dtype=float, device="cuda", requires_grad=True)
+b = wp.array([3.0, 4.0], dtype=float, device="cuda", requires_grad=True)
+c = wp.zeros(2, dtype=float, device="cuda", requires_grad=True)
+
+tape = wp.Tape()
+with tape:
+    wp.launch(add_kernel, dim=2, inputs=[a, b], outputs=[c])
+
+warp.autograd.gradcheck_tape(tape)
+```
+
+---
+
+## jacobian()
+
+Compute the full Jacobian matrix of a Warp kernel (or callable) using automatic differentiation.
+
+```python
+warp.autograd.jacobian(
+    function: wp.Kernel | Callable,
+    dim: tuple[int] | None = None,
+    inputs: Sequence | None = None,
+    outputs: Sequence | None = None,
+    input_output_mask: list[tuple] | None = None,
+    device: wp.DeviceLike = None,
+    max_blocks: int = 0,
+    block_dim: int = 256,
+    max_outputs_per_var: int = -1,
+    plot_jacobians: bool = False,
+) -> dict[tuple, wp.array]
+```
+
+<ParamField path="function" type="wp.Kernel | Callable" required>
+  Kernel or function to differentiate.
+</ParamField>
+<ParamField path="plot_jacobians" type="bool">
+  Visualize each Jacobian block as a heatmap using `matplotlib`.
+</ParamField>
+
+<ResponseField name="return" type="dict[tuple, wp.array]">
+  Dictionary mapping `(input_idx, output_idx)` pairs to 2D Jacobian arrays of shape `(n_outputs, n_inputs)`.
+</ResponseField>
+
+---
+
+## jacobian_fd()
+
+Compute the Jacobian using finite differences (numerical approximation).
+
+```python
+warp.autograd.jacobian_fd(
+    function: wp.Kernel | Callable,
+    dim: tuple[int] | None = None,
+    inputs: Sequence | None = None,
+    outputs: Sequence | None = None,
+    input_output_mask: list[tuple] | None = None,
+    device: wp.DeviceLike = None,
+    max_blocks: int = 0,
+    block_dim: int = 256,
+    max_inputs_per_var: int = -1,
+    eps: float = 1e-4,
+    plot_jacobians: bool = False,
+) -> dict[tuple, wp.array]
+```
+
+<ResponseField name="return" type="dict[tuple, wp.array]">
+  Same structure as `jacobian()` — maps `(input_idx, output_idx)` to finite-difference Jacobian arrays.
+</ResponseField>
+
+---
+
+## jacobian_plot()
+
+Visualize one or more Jacobian (or error) matrices as color-coded heatmaps using `matplotlib`.
+
+```python
+warp.autograd.jacobian_plot(
+    jacs: dict[tuple, wp.array],
+    metadata=None,
+    inputs: Sequence | None = None,
+    outputs: Sequence | None = None,
+    title: str = "Jacobians",
+)
+```
+
+<ParamField path="jacs" type="dict[tuple, wp.array]" required>
+  Dictionary of Jacobian arrays as returned by `jacobian()` or `jacobian_fd()`.
+</ParamField>
+<ParamField path="title" type="str">
+  Plot window title.
+</ParamField>
+
+---
+
+## Full gradient debugging example
+
+```python
+import warp as wp
+import warp.autograd
+
+@wp.kernel
+def quadratic(
+    x: wp.array(dtype=float),
+    out: wp.array(dtype=float),
+):
+    i = wp.tid()
+    out[i] = x[i] * x[i]   # d(out)/d(x) = 2*x
+
+x = wp.array([1.0, 2.0, 3.0], dtype=float, device="cuda", requires_grad=True)
+out = wp.zeros(3, dtype=float, device="cuda", requires_grad=True)
+
+# Compute both Jacobians for comparison
+jac_ad = warp.autograd.jacobian(quadratic, dim=3, inputs=[x], outputs=[out])
+jac_fd = warp.autograd.jacobian_fd(quadratic, dim=3, inputs=[x], outputs=[out])
+
+for key in jac_ad:
+    print(f"AD Jacobian diagonal: {jac_ad[key].numpy().diagonal()}")
+    # Expected: [2.0, 4.0, 6.0]
+
+# Full check with summary table
+warp.autograd.gradcheck(
+    quadratic,
+    dim=3,
+    inputs=[x],
+    outputs=[out],
+    eps=1e-4,
+    atol=1e-3,
+    rtol=1e-2,
+    show_summary=True,
+)
+```

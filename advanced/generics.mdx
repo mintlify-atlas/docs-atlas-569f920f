@@ -1,0 +1,201 @@
+---
+title: "Generic and Template Kernels in Warp"
+description: "Write type-parametric Warp kernels using Python's Any annotation and wp.overload for explicit specializations across scalar and vector types."
+keywords: ["warp generics", "template kernels", "wp.overload", "Any type", "type inference"]
+---
+
+Warp supports writing generic kernels and functions that act as templates, which can be instantiated with different concrete types. This page explains how to use `typing.Any` to define type-parametric kernels in NVIDIA Warp, how type inference works at launch time, and how to use `wp.overload` to control instantiation explicitly.
+
+## Generic kernels
+
+A generic kernel uses `typing.Any` in place of concrete types. Warp automatically generates a concrete kernel instance for each unique combination of argument types it encounters at launch time.
+
+```python
+from typing import Any
+import warp as wp
+
+@wp.kernel
+def scale(x: wp.array[Any], s: Any):
+    i = wp.tid()
+    x[i] = s * x[i]
+
+data = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+n = len(data)
+
+x16 = wp.array(data, dtype=wp.float16)
+x32 = wp.array(data, dtype=wp.float32)
+x64 = wp.array(data, dtype=wp.float64)
+
+# The same kernel works across all three float types
+wp.launch(scale, dim=n, inputs=[x16, wp.float16(3)])
+wp.launch(scale, dim=n, inputs=[x32, wp.float32(3)])
+wp.launch(scale, dim=n, inputs=[x64, wp.float64(3)])
+```
+
+Under the hood, each `wp.launch()` call with a new combination of types triggers the generation of a new concrete kernel instance and a module reload.
+
+## Type inference
+
+When launching a generic kernel, Warp infers concrete types from the arguments. Keep these rules in mind to get the types you expect:
+
+- **Scalars**: plain Python `int` is treated as `wp.int32`; plain Python `float` is treated as `wp.float32`. Use explicit Warp types like `wp.float16(3)` or `wp.int64(42)` to avoid ambiguity.
+- **Vectors and matrices**: pass as Warp types (`wp.vec3f(...)`, `wp.mat22h(...)`) rather than plain tuples or lists.
+- **Arrays and structs**: pass normally — the dtype is already encoded in the array.
+
+## Implicit vs. explicit instantiation
+
+### Implicit instantiation
+
+When you launch a generic kernel with a new set of types, Warp creates a new instance automatically. This is convenient, but each new instantiation forces a module reload:
+
+```text
+Module __main__ load on device 'cuda:0' took 170.37 ms
+Module __main__ load on device 'cuda:0' took 171.43 ms
+Module __main__ load on device 'cuda:0' took 179.49 ms
+```
+
+<Warning>
+Module reloading during CUDA graph capture is not allowed on older CUDA drivers (CUDA 12.2 and earlier). Implicit instantiation inside a capture block will cause the capture to fail on those drivers.
+</Warning>
+
+### Explicit instantiation with `@wp.overload`
+
+Declare all overloads before the first launch so the module loads only once with all instances in place.
+
+<Tabs>
+  <Tab title="Decorator syntax">
+    ```python
+    @wp.overload
+    def scale(x: wp.array[wp.float16], s: wp.float16):
+        ...
+
+    @wp.overload
+    def scale(x: wp.array[wp.float32], s: wp.float32):
+        ...
+
+    @wp.overload
+    def scale(x: wp.array[wp.float64], s: wp.float64):
+        ...
+    ```
+    The kernel body is replaced with `...` — Warp reuses the original implementation.
+  </Tab>
+  <Tab title="Function syntax (list)">
+    ```python
+    wp.overload(scale, [wp.array[wp.float16], wp.float16])
+    wp.overload(scale, [wp.array[wp.float32], wp.float32])
+    wp.overload(scale, [wp.array[wp.float64], wp.float64])
+    ```
+  </Tab>
+  <Tab title="Function syntax (dict)">
+    ```python
+    # Only generic arguments need to be listed
+    wp.overload(scale, {"x": wp.array[wp.float16], "s": wp.float16})
+    wp.overload(scale, {"x": wp.array[wp.float32], "s": wp.float32})
+    wp.overload(scale, {"x": wp.array[wp.float64], "s": wp.float64})
+    ```
+  </Tab>
+</Tabs>
+
+### Batch registration in a loop
+
+```python
+for T in [wp.float16, wp.float32, wp.float64]:
+    wp.overload(scale, [wp.array[T], T])
+```
+
+### Saving concrete instances
+
+`wp.overload()` returns the concrete kernel instance, which can be stored and launched directly. Launching a concrete instance is faster because Warp skips type inference and has more relaxed argument coercion rules:
+
+```python
+scale_f16 = wp.overload(scale, [wp.array[wp.float16], wp.float16])
+scale_f32 = wp.overload(scale, [wp.array[wp.float32], wp.float32])
+scale_f64 = wp.overload(scale, [wp.array[wp.float64], wp.float64])
+
+# Plain Python int `3` is automatically coerced to the required type
+wp.launch(scale_f16, dim=n, inputs=[x16, 3])
+wp.launch(scale_f32, dim=n, inputs=[x32, 3])
+wp.launch(scale_f64, dim=n, inputs=[x64, 3])
+```
+
+## Generic functions
+
+Device functions (`@wp.func`) can also be generic. All required function overloads are generated automatically when the function is used inside a kernel — no explicit `wp.overload` call is needed for functions.
+
+```python
+from typing import Any
+import warp as wp
+
+@wp.func
+def f(x: Any):
+    return x * x
+
+# Use a generic function in a regular (non-generic) kernel
+@wp.kernel
+def square_float(a: wp.array[float]):
+    i = wp.tid()
+    a[i] = f(a[i])
+
+# Use a generic function in a generic kernel
+@wp.kernel
+def square_any(a: wp.array[Any]):
+    i = wp.tid()
+    a[i] = f(a[i])
+```
+
+## The `type()` operator
+
+Arithmetic expressions inside generic kernels require operands with matching types. Plain integer literals like `3` are always `wp.int32`, which breaks generic code that operates on other types. The `type()` operator returns the type of its argument at compile time, enabling correct type-safe expressions:
+
+```python
+@wp.func
+def triple(x: Any):
+    # type(x)(3) converts the literal 3 to the same type as x
+    return type(x)(3) * x
+```
+
+You can use `type()` anywhere a type cast is needed. Here is a generic `arange` kernel using two equivalent patterns:
+
+<CodeGroup>
+
+```python Using type()
+@wp.kernel
+def arange(a: wp.array[Any]):
+    i = wp.tid()
+    a[i] = type(a[0])(i)
+```
+
+```python Using array.dtype
+@wp.kernel
+def arange(a: wp.array[Any]):
+    i = wp.tid()
+    a[i] = a.dtype(i)
+```
+
+</CodeGroup>
+
+Both patterns convert the integer thread index `i` to the array's element type before storing it.
+
+## Limitations
+
+<AccordionGroup>
+  <Accordion title="Module reloading and kernel caching">
+    Each new implicit instantiation adds the new kernel instance to the module, which triggers a reload and invalidates the module hash. This also affects non-generic kernels: if kernel definitions are interleaved with launches, every launch triggers a reload. Using explicit instantiation before any launch avoids this.
+  </Accordion>
+  <Accordion title="Graph capture on older drivers">
+    On CUDA 12.2 and older, module reloading during graph capture is not permitted. Always use explicit `wp.overload` calls before beginning a `wp.ScopedCapture` block when your graph uses generic kernels.
+  </Accordion>
+  <Accordion title="Type variables">
+    The `type()` operator cannot be assigned to a variable inside a kernel or function. The following is not yet supported:
+
+    ```python
+    @wp.func
+    def triple(x: Any):
+        T = type(x)   # Not allowed
+        return T(3) * x
+    ```
+  </Accordion>
+  <Accordion title="Kernel overloading by argument count">
+    It is not currently possible to define multiple kernels with the same name but different numbers of arguments. This restriction may be lifted in a future release.
+  </Accordion>
+</AccordionGroup>

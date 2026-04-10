@@ -1,0 +1,426 @@
+---
+title: "Profiling and Debugging Warp Applications"
+description: "Time Warp kernels with ScopedTimer, add NVTX ranges for Nsight Systems, enable debug mode for bounds checking, and isolate CUDA errors with verify_cuda."
+keywords: ["warp profiling", "warp debugging", "ScopedTimer", "NVTX", "Nsight", "debug mode", "wp.print_diagnostics", "verify_cuda"]
+---
+
+Warp provides a range of tools to measure kernel performance, integrate with NVIDIA profiling tools, and catch errors in GPU kernels. This page covers the full profiling and debugging toolkit in NVIDIA Warp, from simple timers to Nsight Compute integration.
+
+## Environment diagnostics
+
+Before filing a bug or investigating unexpected behavior, print a complete snapshot of the Warp build and runtime environment:
+
+```python
+import warp as wp
+wp.print_diagnostics()
+```
+
+Or from the command line:
+
+```bash
+python -c "import warp; warp.print_diagnostics()"
+```
+
+The output includes software versions, CUDA driver and toolkit info, build flags, and details for each detected device. Include this output whenever you file a bug report.
+
+## Timing with `ScopedTimer`
+
+`wp.ScopedTimer` measures the time taken by a block of code. It is the quickest way to get performance numbers for a section of a Warp program.
+
+### CPU scheduling time
+
+By default, `ScopedTimer` measures how long the CPU spends scheduling CUDA operations. Because most CUDA operations are asynchronous, this does **not** include actual GPU execution time:
+
+```python
+with wp.ScopedTimer("Demo"):
+    for device in wp.get_cuda_devices():
+        a = wp.zeros(10_000_000, dtype=float, device=device)
+        wp.launch(inc_loop, dim=a.size, inputs=[a, 500], device=device)
+        wp.launch(inc_loop, dim=a.size, inputs=[a, 1000], device=device)
+        wp.launch(inc_loop, dim=a.size, inputs=[a, 1500], device=device)
+        wp.copy(host_array, a)
+
+# Output: Demo took 0.52 ms
+```
+
+### Including GPU execution time
+
+Add `synchronize=True` to wait for all GPU work to finish before stopping the timer:
+
+```python
+with wp.ScopedTimer("Demo", synchronize=True):
+    ...
+
+# Output: Demo took 4.91 ms
+```
+
+### NVTX integration for Nsight Systems
+
+Mark the timer's range on the Nsight Systems timeline by adding `use_nvtx=True`. Customize the color with the `color` argument:
+
+```python
+with wp.ScopedTimer("Demo", use_nvtx=True, color="yellow"):
+    ...
+```
+
+Install the NVTX package first:
+
+```bash
+pip install nvtx
+```
+
+The NVTX range appears in the `NVTX / Start & End` row in Nsight Systems, letting you correlate CPU scheduling and GPU execution visually.
+
+### CUDA activity profiling
+
+`ScopedTimer` can record timing events for individual CUDA activities using `cuda_filter`:
+
+```python
+with wp.ScopedTimer("Demo", cuda_filter=wp.TIMING_ALL):
+    ...
+```
+
+<AccordionGroup>
+  <Accordion title="Available cuda_filter flags">
+
+    | Flag | What it times |
+    |---|---|
+    | `wp.TIMING_KERNEL` | `@wp.kernel` functions you write |
+    | `wp.TIMING_KERNEL_BUILTIN` | Internal Warp library kernels |
+    | `wp.TIMING_MEMCPY` | Host-to-device, device-to-host, and peer-to-peer transfers |
+    | `wp.TIMING_MEMSET` | Memory initialization (e.g., `wp.zeros`) |
+    | `wp.TIMING_GRAPH` | CUDA graph launches |
+    | `wp.TIMING_ALL` | All of the above |
+
+  </Accordion>
+</AccordionGroup>
+
+The output includes a timeline, an activity summary, and a per-device summary:
+
+```text
+CUDA timeline:
+----------------+---------+------------------------
+Time            | Device  | Activity
+----------------+---------+------------------------
+    0.021504 ms | cuda:0  | memset
+    0.163840 ms | cuda:0  | forward kernel inc_loop
+    0.306176 ms | cuda:0  | forward kernel inc_loop
+    ...
+
+CUDA activity summary:
+----------------+---------+------------------------
+Total time      | Count   | Activity
+----------------+---------+------------------------
+    0.072704 ms |       2 | memset
+    3.046400 ms |       6 | forward kernel inc_loop
+    4.591616 ms |       2 | memcpy DtoH
+
+CUDA device summary:
+----------------+---------+------------------------
+Total time      | Count   | Device
+----------------+---------+------------------------
+    3.398624 ms |       5 | cuda:0
+    4.312096 ms |       5 | cuda:1
+Demo took 0.92 ms
+```
+
+<Warning>
+CUDA activity profiling injects CUDA events and adds overhead. Enable it only during profiling, not in production code. Timing resolution is approximately 0.5 µs — very short operations may show inflated times.
+</Warning>
+
+### Custom reporting functions
+
+Pass a `report_func` to aggregate results your own way. The function receives a list of `wp.TimingResult` objects:
+
+```python
+def print_custom_report(results, indent=""):
+    forward_time = sum(r.elapsed for r in results if r.name.startswith("forward kernel"))
+    backward_time = sum(r.elapsed for r in results if r.name.startswith("backward kernel"))
+    print(f"{indent}Forward kernels  : {forward_time:.6f} ms")
+    print(f"{indent}Backward kernels : {backward_time:.6f} ms")
+
+with wp.ScopedTimer("Example", cuda_filter=wp.TIMING_KERNEL, report_func=print_custom_report):
+    for _ in range(5):
+        example.step()
+```
+
+### Using timing functions directly
+
+Capture activity timings without `ScopedTimer`:
+
+```python
+wp.timing_begin(cuda_filter=wp.TIMING_ALL)
+
+# ... code to profile ...
+
+results = wp.timing_end()
+wp.timing_print(results)
+```
+
+## CUDA event timing
+
+CUDA events provide precise timing for arbitrary code sections, including inside graph captures:
+
+<Tabs>
+  <Tab title="Eager timing">
+    ```python
+    with wp.ScopedDevice("cuda:0") as device:
+        wp.load_module(device=device)
+
+        e1 = wp.Event(enable_timing=True)
+        e2 = wp.Event(enable_timing=True)
+
+        n = 10_000_000
+
+        wp.record_event(e1)
+        a = wp.zeros(n, dtype=float)
+        wp.launch(inc, dim=n, inputs=[a])
+        wp.record_event(e2)
+
+        elapsed = wp.get_event_elapsed_time(e1, e2)
+        print(f"Elapsed: {elapsed:.3f} ms")
+    ```
+  </Tab>
+  <Tab title="Graph timing">
+    ```python
+    with wp.ScopedDevice("cuda:0") as device:
+        wp.load_module(device=device)
+
+        e1 = wp.Event(enable_timing=True)
+        e2 = wp.Event(enable_timing=True)
+        n = 10_000_000
+
+        with wp.ScopedCapture() as capture:
+            wp.record_event(e1)
+            a = wp.zeros(n, dtype=float)
+            wp.launch(inc, dim=n, inputs=[a])
+            wp.record_event(e2)
+
+        wp.capture_launch(capture.graph)
+
+        # Timings are available after the graph is launched and synchronized
+        elapsed = wp.get_event_elapsed_time(e1, e2)
+        print(f"Elapsed: {elapsed:.3f} ms")
+    ```
+  </Tab>
+</Tabs>
+
+## Nsight Systems workflow
+
+Nsight Systems provides a system-wide timeline of CPU and GPU activity. To annotate your Warp code on the timeline, use `ScopedTimer` with `use_nvtx=True` (see above) or annotate directly with the `nvtx` package:
+
+```bash
+nsys profile --stats=true python my_script.py
+```
+
+## Nsight Compute kernel profiling
+
+Nsight Compute provides detailed per-kernel metrics and roofline analysis. A recommended workflow:
+
+<Steps>
+  <Step title="Enable line information">
+    ```python
+    import warp as wp
+    wp.config.lineinfo = True
+    ```
+    Or per-module: `wp.set_module_options({"lineinfo": True})`. This correlates SASS instructions with your Python kernel code in Nsight Compute.
+  </Step>
+  <Step title="Profile with Nsight Systems to find hot kernels">
+    ```bash
+    nsys profile --stats=true python example_sph.py --num-frames 10
+    ```
+    Identify the full CUDA kernel name from the output (e.g., `get_acceleration_a9fb4286_cuda_kernel_forward`).
+  </Step>
+  <Step title="Profile with Nsight Compute">
+    ```bash
+    ncu -o report -k get_acceleration_a9fb4286_cuda_kernel_forward \
+        --set full -c 5 python example_sph.py --num-frames 10
+    ```
+    Limit launches with `-c` to reduce profiling time. Use `--open-in-ui` to open the report automatically.
+  </Step>
+  <Step title="Import source files into the report">
+    ```bash
+    ncu --import-source 1 -f -o report \
+        -k get_acceleration_a9fb4286_cuda_kernel_forward \
+        --set full -c 5 python example_sph.py --num-frames 10
+    ```
+    This snapshots the source at profiling time, preventing stale line correlations after edits.
+  </Step>
+</Steps>
+
+<Tip>
+Set `wp.config.line_directives = False` to correlate SASS with generated CUDA-C instead of Python source. This can make Nsight Compute analysis cleaner when one Python line maps to hundreds of SASS instructions.
+</Tip>
+
+## Debug mode
+
+Debug mode adds bounds checking, overflow detection, and GPU line-number information to compiled kernels:
+
+```python
+wp.config.mode = "debug"
+```
+
+Or per-module:
+
+```python
+wp.set_module_options({"mode": "debug"})
+```
+
+With debug mode enabled, Warp will:
+
+- Raise an assertion on array accesses outside the defined shape.
+- Warn if `wp.tid()` would return an overflowed value on a large grid.
+- (GPU) Warn if the CUDA grid dimensions have been capped.
+- (GPU) Generate line-number information for device code.
+
+### Assertions in kernels
+
+`assert` statements inside kernels are active only in debug mode:
+
+```python
+import warp as wp
+
+wp.config.mode = "debug"
+
+@wp.kernel
+def expect_ones(a: wp.array[int]):
+    i = wp.tid()
+    assert a[i] == 1, "Array element must be 1"
+
+input_array = wp.zeros(1, dtype=int)
+wp.launch(expect_ones, input_array.shape, inputs=[input_array])
+wp.synchronize_device()
+```
+
+## Printing values and verbose output
+
+### Printing from kernels
+
+Use `wp.print()` inside kernels to print any built-in type:
+
+```python
+v = wp.vec3(1.0, 2.0, 3.0)
+wp.print(v)  # [1.0, 2.0, 3.0]
+```
+
+For C-style formatted output of scalar types, use `wp.printf()`:
+
+```python
+@wp.kernel
+def mykernel():
+    x = 1.0
+    i = 2
+    wp.printf("float: %f, int: %d\n", x, i)
+```
+
+### Launch logging and verbose mode
+
+```python
+wp.config.print_launches = True   # print every kernel launch and its arguments
+wp.config.verbose = True          # print codegen progress and non-differentiable op warnings
+wp.config.verbose_warnings = True # include call-site info for every Warp UserWarning
+```
+
+## CUDA error verification
+
+Out-of-bounds memory accesses put the CUDA context into an error state that can cause silent failures in subsequent launches. Enable per-launch context checking:
+
+```python
+wp.config.verify_cuda = True
+```
+
+This synchronizes after every launch to detect errors immediately.
+
+<Warning>
+`verify_cuda` synchronizes CPU and GPU after every kernel launch, which adds significant overhead. Use it only during debugging.
+</Warning>
+
+## Non-finite value detection
+
+`wp.config.verify_fp = True` prints a message whenever a kernel produces a NaN or infinity. Combined with debug mode, it raises an assertion instead:
+
+```python
+wp.config.verify_fp = True
+wp.config.mode = "debug"
+```
+
+## Kernel cache inspection
+
+The generated CUDA-C and compiled binaries for each module are stored in the kernel cache. The cache location is printed when `wp.init()` is called:
+
+```text
+Kernel cache: C:\Users\...\warp\Cache\0.8.1
+```
+
+Each subfolder starts with `wp_` and ends with a hexadecimal hash of the module contents. Inspect the `.cu` files to see the code Warp generated from your Python kernels.
+
+To disable caching (useful when debugging cache-related issues):
+
+```python
+wp.config.cache_kernels = False
+```
+
+## Compute Sanitizer
+
+For memory access issues that bypass Warp's own checks, use NVIDIA Compute Sanitizer:
+
+```bash
+compute-sanitizer --tool memcheck python sim.py
+compute-sanitizer --tool initcheck python sim.py
+```
+
+Compute Sanitizer is part of the CUDA Toolkit and can detect uninitialized reads, out-of-bounds accesses, and race conditions.
+
+## Step-through debugging
+
+Compile kernels in debug mode, then attach a debugger to the Python process and set breakpoints in the generated code in the kernel cache.
+
+For GPU kernel debugging on Linux, insert `wp.breakpoint()` into the kernel and use CUDA-GDB or the NVIDIA Nsight Visual Studio Code Edition extension. A VSCode launch configuration:
+
+```json
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "CUDA-GDB + Python: Launch",
+            "type": "cuda-gdb",
+            "request": "launch",
+            "program": "${command:python.interpreterPath}",
+            "args": ["${file}"]
+        }
+    ]
+}
+```
+
+## Benchmarking cold-start compilation
+
+Warp uses two cache layers — its own kernel cache and the CUDA driver's compute cache. Both must be cleared for an accurate cold-start benchmark:
+
+<Steps>
+  <Step title="Clear Warp caches">
+    ```python
+    wp.clear_kernel_cache()
+    wp.clear_lto_cache()   # clears MathDx LTO objects used by tile operations
+    ```
+  </Step>
+  <Step title="Clear or disable the CUDA compute cache">
+    <Tabs>
+      <Tab title="Delete cache (Linux)">
+        ```bash
+        rm -rf ~/.nv/ComputeCache/*
+        ```
+      </Tab>
+      <Tab title="Delete cache (Windows PowerShell)">
+        ```bash
+        Remove-Item -Recurse -Force "$env:APPDATA\NVIDIA\ComputeCache\*"
+        ```
+      </Tab>
+      <Tab title="Disable cache entirely">
+        ```bash
+        CUDA_CACHE_DISABLE=1 python my_benchmark.py
+        ```
+        Disabling the cache eliminates file-system overhead and can produce faster (but different) timings than running with an empty cache.
+      </Tab>
+    </Tabs>
+  </Step>
+</Steps>

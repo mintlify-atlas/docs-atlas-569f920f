@@ -1,0 +1,298 @@
+---
+title: "CUDA Concurrency: Streams and Graph Capture"
+description: "Overlap compute and data transfer in NVIDIA Warp using CUDA streams, event-based synchronization, CUDA graph capture, and multi-GPU concurrent execution."
+keywords: ["warp streams", "CUDA concurrency", "wp.Stream", "wp.ScopedStream", "CUDA graph capture", "wp.capture_launch", "multi-GPU"]
+---
+
+Warp builds directly on CUDA's concurrency model to let you overlap kernel execution with data transfers, run work across multiple GPUs simultaneously, and replay captured operation sequences at low overhead. This page covers NVIDIA Warp's asynchronous execution model, stream and event APIs, CUDA graph capture, and practical guidance on synchronization.
+
+## Asynchronous operations
+
+### Kernel launches
+
+`wp.launch()` on a CUDA device returns immediately after scheduling the kernel — the GPU executes it asynchronously while the CPU continues:
+
+```python
+wp.launch(kernel1, dim=n, inputs=[a], device="cuda:0")
+
+# CPU work runs concurrently with the GPU kernel
+do_cpu_work()
+```
+
+Kernels launched on different CUDA devices also execute concurrently:
+
+```python
+wp.launch(kernel1, dim=n, inputs=[a0], device="cuda:0")
+wp.launch(kernel2, dim=n, inputs=[a1], device="cuda:1")
+
+do_cpu_work()  # runs while both GPUs are busy
+```
+
+<Note>
+CPU kernel launches (`device="cpu"`) are synchronous — `wp.launch()` blocks until the kernel finishes. Launch the CUDA kernel first to overlap it with a CPU kernel.
+</Note>
+
+### Array creation and copying
+
+CUDA array creation (including `wp.zeros`, `wp.ones`, `wp.full`) is asynchronous. Host-to-device and device-to-host copies are asynchronous **only if the CPU array is pinned**:
+
+```python
+h = wp.zeros(n, dtype=float, device="cpu")              # not pinned — copies are synchronous
+p = wp.zeros(n, dtype=float, device="cpu", pinned=True) # pinned — copies are asynchronous
+d = wp.zeros(n, dtype=float, device="cuda:0")
+
+wp.copy(d, h)  # synchronous (host is not pinned)
+wp.copy(d, p)  # asynchronous (host is pinned)
+
+wp.synchronize_device("cuda:0")
+```
+
+Device-to-device copies on the same GPU are always asynchronous. For peer-to-peer (GPU-to-GPU) copies, synchronize the source device first to ensure the source array is ready:
+
+```python
+a0 = wp.zeros(n, dtype=float, device="cuda:0")
+a1 = wp.empty(n, dtype=float, device="cuda:1")
+
+wp.synchronize_device("cuda:0")   # ensure source array is ready
+wp.copy(a1, a0)                   # async peer-to-peer copy on cuda:1
+wp.synchronize_device("cuda:1")   # wait for copy to complete
+```
+
+## CUDA streams
+
+A CUDA stream is an ordered sequence of operations on a single GPU. Operations on different streams may execute concurrently.
+
+Warp creates one default stream per CUDA device at initialization. All operations on a device go to its current stream unless you specify otherwise.
+
+### Creating streams
+
+```python
+s1 = wp.Stream("cuda:0")  # new stream on a specific device
+s2 = wp.Stream()           # new stream on the current default device
+
+# Wrap an external stream handle (e.g. from PyTorch)
+s3 = wp.Stream("cuda:0", cuda_stream=external_handle)
+```
+
+### Using `wp.ScopedStream`
+
+`wp.ScopedStream` is the recommended way to run a sequence of operations on a specific stream. It automatically synchronizes the new stream with the previous stream on the device when entering the scope, preventing use-before-ready race conditions:
+
+```python
+stream = wp.Stream("cuda:0")
+
+with wp.ScopedStream(stream):
+    a = wp.zeros(n, dtype=float)
+    b = wp.empty(n, dtype=float)
+    wp.launch(kernel, dim=n, inputs=[a])
+    wp.copy(b, a)
+```
+
+Use multiple streams to overlap compute and data transfer:
+
+```python
+with wp.ScopedDevice("cuda:0"):
+    a = wp.zeros(n, dtype=float)
+    b = wp.empty(n, dtype=float)
+    c = wp.ones(n, dtype=float, device="cpu", pinned=True)
+
+    compute_stream = wp.Stream()
+    transfer_stream = wp.Stream()
+
+    with wp.ScopedStream(compute_stream):
+        wp.launch(kernel, dim=n, inputs=[a])
+
+    with wp.ScopedStream(transfer_stream):
+        wp.copy(b, c)  # runs concurrently with the kernel above
+```
+
+### Explicit stream arguments
+
+For single launches, passing `stream=` directly avoids the overhead of `wp.ScopedStream`:
+
+```python
+wp.launch(kernel, dim=n, inputs=[a], stream=my_stream)
+wp.capture_launch(graph, stream=my_stream)
+wp.copy(dst, src, stream=my_stream)
+```
+
+When `stream=` is provided, the `device=` argument can be omitted — Warp infers the device from the stream.
+
+### Stream priorities
+
+Streams accept a `priority` parameter. Higher-priority streams (`priority=-1`) are preferred by the GPU scheduler over low-priority streams (`priority=0`):
+
+```python
+stream_lo = wp.Stream(wp.get_device(), priority=0)   # low priority
+stream_hi = wp.Stream(wp.get_device(), priority=-1)  # high priority
+```
+
+Priorities are hints, not hard guarantees, and have no effect on memory transfers.
+
+## Event-based synchronization
+
+CUDA events synchronize streams with each other **without blocking the CPU thread**. Events are tied to a specific device but can be waited on from streams on other devices.
+
+### Recording and waiting
+
+```python
+stream1 = wp.Stream("cuda:0")
+stream2 = wp.Stream("cuda:0")
+event   = wp.Event("cuda:0")
+
+# Record a synchronization point on stream1
+stream1.record_event(event)
+
+# Make stream2 wait until stream1 reaches that point
+stream2.wait_event(event)
+```
+
+`Stream.wait_stream()` combines both steps:
+
+```python
+stream2.wait_stream(stream1)
+```
+
+### Producer-consumer pattern
+
+```python
+with wp.ScopedDevice("cuda:0"):
+    a = wp.empty(n, dtype=float)
+    b = wp.ones(n, dtype=float, device="cpu", pinned=True)
+
+    producer_stream = wp.Stream()
+    consumer_stream = wp.Stream()
+
+    with wp.ScopedStream(producer_stream):
+        wp.copy(a, b)              # async host-to-device copy
+        event = wp.record_event()  # mark when the copy is done
+
+    with wp.ScopedStream(consumer_stream):
+        do_other_consumer_work()
+        wp.wait_event(event)       # wait for the copy before consuming
+        wp.launch(kernel, dim=n, inputs=[a])
+```
+
+### Blocking the host on an event
+
+Use `wp.synchronize_event()` to block the CPU until a specific event completes, while letting later operations on the same stream continue asynchronously:
+
+```python
+stream = wp.get_stream("cuda:0")
+
+a = wp.full(N, 17, dtype=float)
+wp.copy(a_host, a)
+a_event = stream.record_event()
+
+b = wp.full(N, 42, dtype=float)
+wp.copy(b_host, b)
+b_event = stream.record_event()
+
+wp.synchronize_event(a_event)
+process(a_host)               # CPU processes a while b copy may still be in flight
+
+wp.synchronize_event(b_event)
+process(b_host)
+```
+
+### Non-blocking status queries
+
+`Stream.is_complete` and `Event.is_complete` poll GPU status without blocking:
+
+```python
+wp.launch(heavy_kernel, dim=8 * 1024 * 1024, outputs=[sum])
+
+counter = 0
+while not wp.get_stream().is_complete:
+    do_cpu_work()
+    counter += 1
+```
+
+## CUDA graph capture
+
+A CUDA graph records a sequence of GPU operations that can be replayed repeatedly with minimal CPU overhead — ideal for simulation loops where the same sequence runs every frame.
+
+### Basic capture
+
+```python
+with wp.ScopedCapture(device="cuda:0") as capture:
+    wp.launch(kernel1, dim=n, inputs=[a])
+    wp.launch(kernel2, dim=n, inputs=[b])
+
+# Replay the graph (very low CPU cost)
+for step in range(1000):
+    wp.capture_launch(capture.graph)
+
+wp.synchronize_device()
+```
+
+<Warning>
+During graph capture, host-side synchronization functions (`wp.synchronize_device()`, `wp.synchronize_stream()`, `array.numpy()`) are not allowed. Only event-based synchronization is permitted inside a capture block.
+</Warning>
+
+### Multi-GPU graph capture
+
+A single CUDA graph can span multiple GPUs. Use events to fork and join additional streams into the capture:
+
+```python
+stream0 = wp.Stream("cuda:0")
+stream1 = wp.Stream("cuda:1")
+
+with wp.ScopedCapture(stream=stream0) as capture:
+    # Fork stream1 into the capture
+    stream1.wait_stream(stream0)
+
+    wp.launch(kernel, dim=n, stream=stream0)
+    wp.launch(kernel, dim=n, stream=stream1)
+
+    # Join stream1 back to stream0
+    stream0.wait_stream(stream1)
+
+# Launches both GPU kernels concurrently
+wp.capture_launch(capture.graph)
+```
+
+### Graphs with concurrent devices
+
+```python
+with wp.ScopedCapture(device="cuda:0") as capture0:
+    do_gpu0_work()
+
+with wp.ScopedCapture(device="cuda:1") as capture1:
+    do_gpu1_work()
+
+# Both graphs run concurrently on their respective devices
+wp.capture_launch(capture0.graph)
+wp.capture_launch(capture1.graph)
+
+do_cpu_work()
+```
+
+## Synchronization guidance
+
+<Info>
+The general rule: use as little synchronization as possible, but not less. Too much synchronization limits parallelism; too little causes incorrect results.
+</Info>
+
+| Function | Scope | Use when |
+|---|---|---|
+| `wp.synchronize()` | All devices, all streams | Debugging only — very heavy-handed |
+| `wp.synchronize_device(device)` | All streams on one device | You need all GPU work on a device to finish |
+| `wp.synchronize_stream(stream)` | One stream | You need one specific stream to finish |
+| `wp.synchronize_event(event)` | One synchronization point | You need results up to a recorded event |
+
+Device-side event synchronization (`stream.wait_event()`, `stream.wait_stream()`) does not block the CPU thread and is the preferred mechanism for coordinating concurrent GPU work.
+
+### Recommended stream adoption path
+
+<Steps>
+  <Step title="Start without streams">
+    Warp's default single-stream-per-device model is correct and straightforward. Many sophisticated algorithms need no stream management at all.
+  </Step>
+  <Step title="Add ScopedStream for targeted overlapping">
+    Identify bottlenecks such as host-to-device transfers ("feeding the beast"). Introduce `wp.ScopedStream` to overlap transfers with compute. The automatic stream synchronization on entry prevents hard-to-catch race conditions.
+  </Step>
+  <Step title="Use explicit stream arguments for maximum performance">
+    Pass `stream=` directly to `wp.launch()`, `wp.copy()`, and `wp.capture_launch()`. You take full responsibility for stream synchronization, but the overhead is minimized.
+  </Step>
+</Steps>

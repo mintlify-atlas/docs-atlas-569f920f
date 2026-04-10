@@ -1,0 +1,195 @@
+---
+title: "Warp Language and Runtime Limitations"
+description: "A complete reference of unsupported Python features, type system constraints, autodiff restrictions, and platform caveats in NVIDIA Warp kernels."
+---
+
+Warp compiles a subset of Python to efficient GPU and CPU code. This page documents features that are unsupported or behave differently from standard Python inside Warp kernels and functions. For bug reports and feature requests, open an issue on [GitHub](https://github.com/NVIDIA/warp/issues).
+
+## Unsupported Python features in kernels
+
+To achieve predictable, high-performance execution on GPUs, Warp does not support certain dynamic Python constructs inside kernels and `@wp.func` functions:
+
+- **Lambda functions** — anonymous functions cannot be defined inside kernels.
+- **List comprehensions** — use fixed-size arrays or explicit loops instead.
+- **Exception handling** — `try`/`except`/`raise` are not supported.
+- **Recursion** — recursive function calls are not supported.
+- **`eval()`** — runtime evaluation of expressions is unavailable.
+- **Dynamic data structures** — Python `list`, `set`, and `dict` cannot be used inside kernels. Use `wp.array` and `wp.struct` instead.
+- **Python standard library** — modules such as `math`, `os`, or `random` cannot be imported or called inside kernels. Use Warp's built-in math functions (e.g., `wp.sqrt()`, `wp.sin()`) instead.
+- **Classes** — only `@wp.struct` is supported as a composite data type; Python classes with methods are not allowed inside kernels.
+
+<Note>
+These restrictions apply only inside `@wp.kernel` and `@wp.func` decorated functions. Regular Python code that **calls** kernels is unrestricted.
+</Note>
+
+## Kernels and user functions
+
+### String arguments
+
+Strings cannot be passed into kernels as arguments.
+
+### `wp.tid()` scope
+
+`wp.tid()` retrieves the current thread index and can only be called directly inside a `@wp.kernel`. It cannot be called from `@wp.func` user functions.
+
+### `wp.atomic_add()` and half-precision
+
+`wp.atomic_add()` does not support `wp.float16` on GPUs with compute capability below 7.0. On such devices the function returns `0.0` without modifying the target memory.
+
+### Runtime constant modification
+
+Modifying a `wp.constant()` value at runtime will **not** trigger recompilation of already-loaded modules. If you change a constant value, call `wp.load_module()` to force a fresh compilation:
+
+```python
+MY_SCALE = wp.constant(2.0)
+
+# Changing the value after module load has no effect on compiled kernels
+# unless the module is explicitly reloaded
+MY_SCALE._value = 4.0  # does NOT recompile
+```
+
+### Constant precision
+
+A `wp.constant()` used without an explicit type constructor defaults to `wp.float32` for Python floats and `wp.int32` for Python integers. To preserve full 64-bit precision, wrap the value explicitly:
+
+```python
+# Loses precision — stored as wp.float32
+PI_32 = wp.constant(3.141592653589793)
+
+# Full precision — stored as wp.float64
+PI_64 = wp.constant(wp.float64(3.141592653589793))
+```
+
+### Grid dimension limit
+
+Each dimension of the launch grid must be representable as a 32-bit signed integer. No single grid dimension may exceed 2³¹ − 1 (2,147,483,647).
+
+### Multi-dimensional grid strides
+
+By default, Warp assigns one CUDA thread per element of the launch grid. For multi-dimensional grids, hardware limits on block dimensions may prevent this. In those cases Warp automatically falls back to grid-stride loops, where some CUDA threads process more than one element. You can use the `max_blocks` parameter in `wp.launch()` to fine-tune this behavior.
+
+### `IntFlag` bitwise negation
+
+Python `IntFlag` values behave like raw integers inside Warp kernels. Bitwise negation (`~`) produces the integer complement rather than a masked combination of flags as Python's standard `IntFlag` semantics would produce.
+
+## Autodiff limitations
+
+Please refer to the [Differentiability](/concepts/differentiability) page for the full set of autodiff limitations and workarounds, including:
+
+- In-place operations and array overwrites that can silently corrupt gradients.
+- Operations requiring custom gradient implementations.
+- Tape usage restrictions during CUDA graph capture.
+
+Enable `wp.config.verify_autograd_array_access = True` to surface warnings about potentially unsafe array writes during gradient computation.
+
+## Arrays
+
+- Arrays can have a **maximum of four dimensions**.
+- Each dimension of a `wp.array` cannot exceed 2³¹ − 1.
+- There are **no complex number types** in Warp. Use pairs of floats to represent complex values.
+
+### Arrays in structs
+
+Modifying flags on an array **after** it has been assigned to a struct field will not propagate the change into the struct's internal representation:
+
+```python
+@wp.struct
+class MyStruct:
+    arr: wp.array[float]
+
+a = wp.zeros(10, dtype=float)
+s = MyStruct()
+s.arr = a
+
+# This does NOT update the copy stored inside s
+a.requires_grad = True
+```
+
+Assign the array to the struct field **after** configuring all flags, or re-assign it to the struct field explicitly.
+
+## Structs
+
+- Struct members **cannot** use the generic type `typing.Any`.
+- Structs **do not support inheritance**. Use composition (embedding one struct inside another) instead.
+
+## Volumes
+
+The sparse-volume topology cannot be changed after tiles for a `wp.Volume` have been allocated. You must create a new `Volume` object if the topology needs to change.
+
+## Scalar math differences from Python
+
+Warp kernel math follows C++11 semantics, which differ from standard Python in the following ways.
+
+### Modulus operator (`%`)
+
+The sign of the result follows the sign of the **dividend** in Warp (C++ behavior), whereas Python follows the sign of the **divisor**:
+
+```python
+@wp.kernel
+def modulus_demo():
+    # Warp (C++ semantics):
+    a = -3 % 2   # a is -1
+    b = 3 % -2   # b is  1
+    c = 3 % 0    # undefined behavior
+
+# Python semantics (for comparison):
+a = -3 % 2   # a is  1
+b = 3 % -2   # b is -1
+c = 3 % 0    # raises ZeroDivisionError
+```
+
+### Power operator (`**`)
+
+The power operator in Warp kernels only accepts **floating-point** operands. Python's `**` operator also works with integers.
+
+### Inverse sine and cosine
+
+`wp.asin()` and `wp.acos()` automatically clamp the input to `[-1, 1]`. Python's `math.asin()` and `math.acos()` raise a `ValueError` for inputs outside this range.
+
+### Rounding
+
+`wp.round()` uses **round-half-away-from-zero**. Python's built-in `round()` uses **Banker's rounding** (round-half-to-even). Use `wp.rint()` when Banker's rounding is required. Both `wp.round()` and `wp.rint()` return the same type as their input, unlike Python where `round()` returns an `int`:
+
+```python
+@wp.kernel
+def rounding_demo():
+    a = wp.round(0.5)  # 1.0  (round-half-away-from-zero)
+    b = wp.rint(0.5)   # 0.0  (Banker's rounding)
+    c = wp.round(1.5)  # 2.0
+    d = wp.rint(1.5)   # 2.0
+
+# Python (for comparison):
+round(0.5)   # 0  (Banker's rounding)
+round(1.5)   # 2
+```
+
+## Variable scope
+
+Warp's scoping rules differ from Python in one important edge case. In standard Python, a variable defined only inside a conditional block is not accessible outside it:
+
+```python
+@wp.func
+def scoping_hazard(cond: bool):
+    if cond:
+        out = 123
+
+    # In Python: UnboundLocalError when cond is False
+    # In Warp:   No error, but out contains undefined data when cond is False
+    print(out)
+```
+
+Warp makes variables accessible outside the block that defined them, but reading an uninitialized variable results in **undefined behavior**. Always initialize variables before conditional branches if they are used afterward.
+
+## Multiple processes
+
+- A CUDA context created in a **parent process cannot be used in a forked child process**. Use the `spawn` start method or avoid creating CUDA contexts before forking.
+- Running multiple processes that share the same kernel cache directory can cause corruption. As a workaround, set a unique `wp.config.kernel_cache_dir` per process:
+
+  ```python
+  import os
+  import warp as wp
+
+  worker_id = int(os.environ.get("WORKER_ID", "0"))
+  wp.config.kernel_cache_dir = f"/tmp/warp_cache_worker_{worker_id}"
+  wp.init()
+  ```

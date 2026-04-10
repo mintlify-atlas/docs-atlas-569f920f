@@ -1,0 +1,302 @@
+---
+title: "Tile-Based GPU Programming in Warp"
+description: "Use Warp tile primitives to write cooperative thread-block kernels with shared memory, Tensor Core GEMM, and cuBLASDx-backed matrix operations."
+keywords: ["warp tiles", "tile programming", "wp.launch_tiled", "tile_matmul", "shared memory", "GEMM", "cooperative kernels"]
+---
+
+Warp's tile primitives allow groups of GPU threads to work cooperatively on shared data, enabling efficient use of shared memory, Tensor Cores, and dedicated linear algebra hardware. This page covers the tiled execution model in NVIDIA Warp, the full set of tile operations, and complete examples including a tile-based general matrix multiply (GEMM).
+
+<Note>
+Full tile support — including `wp.tile_matmul`, `wp.tile_fft`, and `wp.tile_cholesky` — requires Warp built with CUDA Toolkit 12.6.3 or newer, which is the default for PyPI distributions starting with Warp 1.5.0.
+</Note>
+
+## Execution model
+
+Warp's standard kernel launches assign one logical thread per grid element. Tiled launches additionally partition the grid into **thread blocks**: groups of threads that execute cooperatively on a single compute unit. Tile operations run across all threads in a block simultaneously, giving you access to:
+
+- **Shared memory**: fast on-chip memory visible to all threads in a block.
+- **Register tiles**: values distributed across all threads in a block, with each thread owning a slice.
+- **Tensor Cores**: hardware matrix-multiply units, accessed via `wp.tile_matmul`.
+
+Use `wp.launch_tiled()` instead of `wp.launch()` to set the block dimension:
+
+```python
+import numpy as np
+import warp as wp
+
+TILE_SIZE = wp.constant(256)
+TILE_THREADS = 64
+
+@wp.kernel
+def compute(a: wp.array2d[float], b: wp.array2d[float]):
+    # Block index (one block per row)
+    i = wp.tid()
+
+    # Cooperatively load a full row into a register tile
+    t = wp.tile_load(a[i], TILE_SIZE)
+
+    # Cooperatively reduce the tile to a single sum
+    s = wp.tile_sum(t)
+
+    # Store result to global memory
+    wp.tile_store(b[i], s)
+
+N = 10
+a_np = np.arange(N).reshape(-1, 1) * np.ones((1, 256), dtype=float)
+a = wp.array(a_np, dtype=float)
+b = wp.zeros((N, 1), dtype=float)
+
+wp.launch_tiled(compute, dim=[a.shape[0]], inputs=[a, b], block_dim=TILE_THREADS)
+```
+
+Each block of `TILE_THREADS` threads cooperatively loads 256 values and reduces them to a single sum.
+
+## Tile storage
+
+Tiles are either in **register** or **shared** memory. Warp chooses the best location automatically, but you can request a specific storage type.
+
+<Tabs>
+  <Tab title="Register tiles">
+    Values are distributed across all threads in the block. With `block_dim=64` and a tile of shape `(1, 256)`, each thread stores 4 elements. Register storage is fastest, but random access by an arbitrary thread requires moving data through shared memory.
+
+    ```python
+    # Allocated in register memory by default
+    t = wp.tile_load(arr, shape=TILE_SIZE)
+    ```
+  </Tab>
+  <Tab title="Shared memory tiles">
+    A single contiguous region of on-chip memory visible to all threads. Required for random element access and operations like `wp.tile_matmul`. Shared memory is limited per block — keep tile sizes appropriate for the hardware.
+
+    ```python
+    # Request shared memory explicitly
+    t = wp.tile_load(arr, shape=TILE_SIZE, storage="shared")
+    ```
+
+    Shared memory tile allocations are guaranteed to be 16-byte aligned.
+  </Tab>
+</Tabs>
+
+<Warning>
+Shared memory is a finite resource. Excessively large tile sizes will cause kernel compilation to fail with a `Failed to compile LTO` error. Set `LIBMATHDX_LOG_LEVEL=5` and re-run to get more details, then reduce the tile size or increase `block_dim` (for FFT operations).
+</Warning>
+
+## Creating tiles
+
+Warp provides several constructors for creating tiles directly without loading from global memory:
+
+| Function | Description |
+|---|---|
+| `wp.tile_zeros(shape, dtype)` | Tile filled with zeros |
+| `wp.tile_ones(shape, dtype)` | Tile filled with ones |
+| `wp.tile_full(shape, value, dtype)` | Tile filled with a constant value |
+| `wp.tile_arange(start, stop, step, dtype)` | Tile with a range of values |
+| `wp.tile(x)` | Collect a per-thread value into a tile |
+| `wp.untile(t)` | Extract each thread's value from a tile |
+
+## Load and store
+
+```python
+# 1D load from a global array starting at offset
+t = wp.tile_load(arr, shape=TILE_SIZE, offset=start)
+
+# 2D load from a 2D global array
+t2d = wp.tile_load(matrix, shape=(TILE_M, TILE_N), offset=(row * TILE_M, col * TILE_N))
+
+# Store a tile back to global memory
+wp.tile_store(out, t, offset=start)
+
+# Atomic add across all blocks
+wp.tile_atomic_add(result, s)
+```
+
+## Arithmetic operations
+
+Tiles support standard Python arithmetic operators. All operations are cooperative and execute across the full block.
+
+```python
+@wp.kernel
+def arithmetic_example(arr_a: wp.array[float], arr_b: wp.array[float]):
+    a = wp.tile_load(arr_a, shape=TILE_SIZE)
+    b = wp.tile_load(arr_b, shape=TILE_SIZE)
+
+    c = a + b        # element-wise addition
+    d = a - b        # element-wise subtraction
+    e = a * b        # element-wise multiplication (both scalar dtype)
+    f = a * 2.0      # scale tile by scalar constant
+    g = a / 2.0      # divide tile by scalar constant
+
+    # Broadcasting: float tile × vec3f constant → vec3f tile
+    h = a * wp.vec3(1.0, 2.0, 3.0)
+```
+
+In-place `+=` and `-=` are supported and differentiable. In-place `*=` and `/=` are not supported on tiles.
+
+**Type promotion summary for `*` and `/`:**
+
+| Tile element type | Constant type | Result type |
+|---|---|---|
+| `float` | `float` | `float` |
+| `float` | `vec3f` | `vec3f` |
+| `float` | `mat33f` | `mat33f` |
+| `vec3f` | `float` | `vec3f` |
+| `mat33f` | `float` | `mat33f` |
+
+## Reductions
+
+```python
+s = wp.tile_sum(t)          # sum of all elements
+m = wp.tile_min(t)          # minimum value
+m = wp.tile_max(t)          # maximum value
+i = wp.tile_argmin(t)       # index of minimum
+i = wp.tile_argmax(t)       # index of maximum
+r = wp.tile_reduce(wp.add, t)  # custom reduction with a binary function
+```
+
+### Accelerating array-wide reductions with tiles
+
+Before tile support, array-wide reductions relied on `wp.atomic_add()`. Using `wp.tile_sum()` and `wp.tile_atomic_add()` together can be dramatically faster by leveraging shared memory:
+
+<CodeGroup>
+
+```python SIMT (baseline, ~27.5 ms on RTX 3090)
+@wp.kernel
+def reduce_array_simt(a: wp.array2d[wp.float64], result: wp.array[wp.float64]):
+    i, j = wp.tid()
+    local_val = a[i, j] * a[i, j]
+    wp.atomic_add(result, 0, local_val)
+```
+
+```python Tile-based (~0.53 ms on RTX 3090, ~52x faster)
+@wp.kernel
+def reduce_array_tile(a: wp.array2d[wp.float64], result: wp.array[wp.float64]):
+    i, j = wp.tid()
+    local_val = a[i, j] * a[i, j]
+
+    t = wp.tile(local_val)          # gather per-thread values into a register tile
+    s = wp.tile_sum(t)              # block-level reduction using shared memory
+    wp.tile_atomic_add(result, s)   # accumulate block results into global memory
+```
+
+</CodeGroup>
+
+## Example: tile-based GEMM
+
+The following is a complete, runnable matrix multiply using `wp.tile_matmul`, which is backed by cuBLASDx:
+
+```python
+import numpy as np
+import warp as wp
+
+TILE_M = wp.constant(8)
+TILE_N = wp.constant(4)
+TILE_K = wp.constant(8)
+TILE_THREADS = 64
+
+@wp.kernel
+def tile_gemm(A: wp.array2d[float], B: wp.array2d[float], C: wp.array2d[float]):
+    # Output tile index
+    i, j = wp.tid()
+
+    sum = wp.tile_zeros(shape=(TILE_M, TILE_N), dtype=wp.float32)
+
+    K = A.shape[1]
+    count = int(K / TILE_K)
+
+    for k in range(0, count):
+        a = wp.tile_load(A, shape=(TILE_M, TILE_K), offset=(i * TILE_M, k * TILE_K))
+        b = wp.tile_load(B, shape=(TILE_K, TILE_N), offset=(k * TILE_K, j * TILE_N))
+
+        # Accumulate: sum += a @ b  (uses Tensor Cores where available)
+        wp.tile_matmul(a, b, sum)
+
+    wp.tile_store(C, sum, offset=(i * TILE_M, j * TILE_N))
+
+
+M = TILE_M * 7
+K = TILE_K * 6
+N = TILE_N * 5
+
+rng = np.random.default_rng(42)
+A = rng.random((M, K), dtype=np.float32)
+B = rng.random((K, N), dtype=np.float32)
+C = np.zeros((M, N), dtype=np.float32)
+
+A_wp = wp.array(A)
+B_wp = wp.array(B)
+C_wp = wp.array(C)
+
+wp.launch_tiled(
+    tile_gemm,
+    dim=(int(M / TILE_M), int(N / TILE_N)),
+    inputs=[A_wp, B_wp, C_wp],
+    block_dim=TILE_THREADS,
+)
+
+np.testing.assert_allclose(C_wp.numpy(), A @ B, rtol=1e-3)
+print("Matrix multiplication passed")
+```
+
+## Mixing tile and SIMT code
+
+Use `wp.tile()` and `wp.untile()` to convert between per-thread scalar values and tile objects within the same kernel, enabling you to mix tile-based cooperative operations with regular SIMT logic:
+
+```python
+TILE_THREADS = 64
+
+@wp.kernel
+def compute():
+    i = wp.tid()
+
+    # Regular per-thread computation
+    x = i * 2.0 + wp.sin(float(i))
+
+    # Collect all per-thread values into a tile (shape = (1, TILE_THREADS))
+    t = wp.tile(x)
+
+    # Apply cooperative reduction
+    s = wp.tile_sum(t)
+    wp.tile_atomic_add(result, s)
+
+wp.launch(compute, dim=[N], inputs=[], block_dim=TILE_THREADS)
+```
+
+<Note>
+All threads in a block must execute tile operations. Surrounding code may contain arbitrary conditional logic, but the tile operation itself must be reached by every thread.
+</Note>
+
+### CPU behavior
+
+On the CPU, `block_dim` is always 1, so tiles created with `wp.tile()` have size 1 and block reductions return the single-thread value. Design kernels to be independent of `block_dim` if they need to produce consistent results on both CPU and GPU.
+
+## Tiles in `@wp.func` functions
+
+Tile parameters in `@wp.func` functions are **passed by reference** (unlike scalars, vectors, and matrices, which are passed by value). In-place modifications to a tile parameter inside a function are visible to the caller:
+
+```python
+@wp.func
+def add_bias(t: wp.tile[float, TILE_M, TILE_N]):
+    t += wp.tile_ones(dtype=float, shape=(TILE_M, TILE_N), storage="register") * 5.0
+
+@wp.kernel(enable_backward=False)
+def compute(input: wp.array2d[float], out: wp.array2d[float]):
+    i = wp.tid()
+    t = wp.tile_load(input, shape=(TILE_M, TILE_N), offset=(0, 0), storage="shared")
+    add_bias(t)           # modifies t in-place; caller sees the change
+    wp.tile_store(out, t) # t now contains input + 5.0
+```
+
+## Linear algebra operations
+
+All of the following require Warp built with MathDx (CUDA Toolkit 12.6.3+):
+
+| Function | Description |
+|---|---|
+| `wp.tile_matmul(a, b, c)` | `c += a @ b` using cuBLASDx / Tensor Cores |
+| `wp.tile_transpose(t)` | Transpose a 2D tile |
+| `wp.tile_fft(t)` / `wp.tile_ifft(t)` | Forward / inverse FFT using cuFFTDx |
+| `wp.tile_cholesky(a)` | Cholesky factorization |
+| `wp.tile_cholesky_solve(L, b)` | Solve using a Cholesky factor |
+
+## Automatic differentiation
+
+Tile programs support automatic differentiation under the same rules as regular Warp kernels. In-place `+=` and `-=` on tiles are differentiable; in-place `*=` and `/=` are not supported for tiles. See the [differentiability guide](/concepts/differentiability) for details.

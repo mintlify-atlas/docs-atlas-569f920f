@@ -1,0 +1,452 @@
+---
+title: "warp.render: Visualization and Rendering"
+description: "API reference for warp.render, NVIDIA Warp's module for real-time OpenGL visualization and Universal Scene Description (USD) export for 3D simulations."
+---
+
+The `warp.render` module in NVIDIA Warp provides renderers for visualizing scenes made up of geometric shapes. `OpenGLRenderer` offers an interactive real-time window for debugging, while `UsdRenderer` exports scenes to Universal Scene Description (USD) files for high-quality rendering in external applications.
+
+<Note>
+  `warp.render` must be explicitly imported: `import warp.render`
+</Note>
+
+## OpenGLRenderer
+
+Hardware-accelerated OpenGL renderer for interactive simulation playback. Supports geometric primitives, meshes, and point clouds with an interactive camera system.
+
+<Note>
+  Requires `pyglet` version 2.0 or later: `pip install pyglet`.
+  Headless rendering on Linux is supported by setting `pyglet.options["headless"] = True` **before** importing `warp.render`.
+</Note>
+
+### Constructor
+
+```python
+warp.render.OpenGLRenderer(
+    title: str = "Warp",
+    scaling: float = 1.0,
+    fps: int = 60,
+    up_axis: str = "Y",
+    screen_width: int = 1024,
+    screen_height: int = 768,
+    near_plane: float = 1.0,
+    far_plane: float = 100.0,
+    camera_fov: float = 45.0,
+    camera_pos: tuple = (0.0, 2.0, 10.0),
+    camera_front: tuple = (0.0, 0.0, -1.0),
+    camera_up: tuple = (0.0, 1.0, 0.0),
+    background_color: tuple = (0.53, 0.8, 0.92),
+    draw_grid: bool = True,
+    draw_sky: bool = True,
+    draw_axis: bool = True,
+    show_info: bool = True,
+    render_wireframe: bool = False,
+    render_depth: bool = False,
+    axis_scale: float = 1.0,
+    vsync: bool = False,
+    headless: bool | None = None,
+    enable_backface_culling: bool = True,
+    enable_mouse_interaction: bool = True,
+    enable_keyboard_interaction: bool = True,
+    device: wp.DeviceLike = None,
+)
+```
+
+<ParamField path="title" type="str">
+  Window caption.
+</ParamField>
+<ParamField path="scaling" type="float">
+  Uniform scale factor applied to the scene.
+</ParamField>
+<ParamField path="fps" type="int">
+  Target frames per second.
+</ParamField>
+<ParamField path="up_axis" type="str">
+  Up direction: `"X"`, `"Y"`, or `"Z"`.
+</ParamField>
+<ParamField path="screen_width" type="int">
+  Initial window width in pixels.
+</ParamField>
+<ParamField path="screen_height" type="int">
+  Initial window height in pixels.
+</ParamField>
+<ParamField path="camera_fov" type="float">
+  Camera field-of-view in degrees.
+</ParamField>
+<ParamField path="camera_pos" type="tuple">
+  Initial camera position as `(x, y, z)`.
+</ParamField>
+<ParamField path="headless" type="bool | None">
+  Run without a visible window. If `None`, determined by `pyglet.options["headless"]`.
+</ParamField>
+<ParamField path="device" type="wp.DeviceLike">
+  Warp device for internal GPU buffers.
+</ParamField>
+
+### Frame lifecycle
+
+```python
+renderer.begin_frame(time: float)
+# ... render calls ...
+renderer.end_frame()
+renderer.render()        # swap buffers / process events
+renderer.is_running()    # returns False when window is closed
+```
+
+| Method | Description |
+|---|---|
+| `begin_frame(time)` | Set current animation time in seconds |
+| `end_frame()` | Finalize the current frame |
+| `render()` | Present the frame and process window events |
+| `is_running()` | Returns `True` while the window is open |
+| `pause()` | Pause the animation loop |
+| `clear_shapes()` | Remove all shapes from the scene |
+| `save()` | Save the current frame to a file |
+
+### Camera control
+
+```python
+renderer.update_view_matrix(
+    cam_pos: tuple = None,
+    cam_front: tuple = None,
+    cam_up: tuple = None,
+)
+```
+
+### Render primitives
+
+<Accordion title="render_sphere()">
+
+```python
+renderer.render_sphere(
+    name: str,
+    pos: tuple,
+    rot: tuple,
+    radius: float,
+    color: tuple = (1.0, 1.0, 1.0),
+    visible: bool = True,
+)
+```
+
+<ParamField path="name" type="str" required>
+  Unique identifier for this shape instance. Calling with the same name updates the existing shape.
+</ParamField>
+<ParamField path="pos" type="tuple" required>
+  Center position as `(x, y, z)`.
+</ParamField>
+<ParamField path="rot" type="tuple" required>
+  Rotation quaternion as `(x, y, z, w)`.
+</ParamField>
+<ParamField path="radius" type="float" required>
+  Sphere radius.
+</ParamField>
+<ParamField path="color" type="tuple">
+  RGB color in `[0, 1]` range.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="render_box()">
+
+```python
+renderer.render_box(
+    name: str,
+    pos: tuple,
+    rot: tuple,
+    extents: tuple,
+    color: tuple = (1.0, 1.0, 1.0),
+    visible: bool = True,
+)
+```
+
+<ParamField path="extents" type="tuple" required>
+  Half-extents along each axis as `(hx, hy, hz)`.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="render_capsule()">
+
+```python
+renderer.render_capsule(
+    name: str,
+    pos: tuple,
+    rot: tuple,
+    radius: float,
+    half_height: float,
+    color: tuple = (1.0, 1.0, 1.0),
+    visible: bool = True,
+)
+```
+
+</Accordion>
+
+<Accordion title="render_cylinder()">
+
+```python
+renderer.render_cylinder(
+    name: str,
+    pos: tuple,
+    rot: tuple,
+    radius: float,
+    half_height: float,
+    color: tuple = (1.0, 1.0, 1.0),
+    visible: bool = True,
+)
+```
+
+</Accordion>
+
+<Accordion title="render_cone()">
+
+```python
+renderer.render_cone(
+    name: str,
+    pos: tuple,
+    rot: tuple,
+    radius: float,
+    half_height: float,
+    color: tuple = (1.0, 1.0, 1.0),
+    visible: bool = True,
+)
+```
+
+</Accordion>
+
+<Accordion title="render_mesh()">
+
+Render an arbitrary triangle mesh.
+
+```python
+renderer.render_mesh(
+    name: str,
+    points: list | np.ndarray | wp.array,
+    indices: list | np.ndarray | wp.array,
+    pos: tuple = (0.0, 0.0, 0.0),
+    rot: tuple = (0.0, 0.0, 0.0, 1.0),
+    scale: tuple = (1.0, 1.0, 1.0),
+    color: tuple = (1.0, 1.0, 1.0),
+    color2: tuple = None,
+    update_topology: bool = False,
+    visible: bool = True,
+)
+```
+
+<ParamField path="points" type="array-like" required>
+  Vertex positions, shape `(n_vertices, 3)`.
+</ParamField>
+<ParamField path="indices" type="array-like" required>
+  Triangle vertex indices, shape `(n_triangles, 3)`.
+</ParamField>
+<ParamField path="update_topology" type="bool">
+  Set to `True` when the connectivity (indices) changes between frames.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="render_points()">
+
+Render a point cloud.
+
+```python
+renderer.render_points(
+    name: str,
+    points: array-like,
+    radius: float,
+    colors: array-like = None,
+    as_spheres: bool = True,
+    visible: bool = True,
+)
+```
+
+<ParamField path="points" type="array-like" required>
+  Point positions, shape `(n_points, 3)`.
+</ParamField>
+<ParamField path="radius" type="float" required>
+  Render radius for each point.
+</ParamField>
+<ParamField path="as_spheres" type="bool">
+  If `True`, renders as full 3D sphere instances; otherwise renders as flat circles.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="render_line_list()">
+
+Render a set of unconnected line segments.
+
+```python
+renderer.render_line_list(
+    name: str,
+    vertices: array-like,
+    indices: array-like,
+    color: tuple = (1.0, 1.0, 1.0),
+    radius: float = 0.01,
+)
+```
+
+</Accordion>
+
+<Accordion title="render_line_strip()">
+
+Render a polyline (connected strip of line segments).
+
+```python
+renderer.render_line_strip(
+    name: str,
+    vertices: array-like,
+    color: tuple = (1.0, 1.0, 1.0),
+    radius: float = 0.01,
+)
+```
+
+</Accordion>
+
+<Accordion title="render_ground()">
+
+Render a ground plane.
+
+```python
+renderer.render_ground(size: float = 1000.0, plane=None)
+```
+
+</Accordion>
+
+---
+
+## UsdRenderer
+
+Exports scenes to Universal Scene Description (USD) files for viewing in USDView, Omniverse Kit-based applications, or Blender.
+
+<Note>
+  Requires `usd-core`: `pip install usd-core`. On Linux aarch64 where `usd-core` is unavailable, use `pip install usd-exchange`.
+</Note>
+
+### Constructor
+
+```python
+warp.render.UsdRenderer(
+    stage: str | Usd.Stage,
+    up_axis: str = "Y",
+    fps: int = 60,
+    scaling: float = 1.0,
+)
+```
+
+<ParamField path="stage" type="str | Usd.Stage" required>
+  A file path (creates a new USD file) or an existing `Usd.Stage` object.
+</ParamField>
+<ParamField path="up_axis" type="str">
+  Stage up axis: `"X"`, `"Y"`, or `"Z"`.
+</ParamField>
+<ParamField path="fps" type="int">
+  Frames per second for animation playback.
+</ParamField>
+<ParamField path="scaling" type="float">
+  Uniform scale factor applied to all entities.
+</ParamField>
+
+### Frame lifecycle
+
+```python
+renderer.begin_frame(time: float)
+# ... render calls ...
+renderer.end_frame()
+renderer.save()        # flush stage to disk
+```
+
+| Method | Description |
+|---|---|
+| `begin_frame(time)` | Set the current animation time code (in seconds) |
+| `end_frame()` | No-op for USD; provided for API symmetry |
+| `save()` | Flush the stage to the output file |
+| `register_body(name)` | Create a transform prim for a named body |
+
+### Render primitives
+
+`UsdRenderer` exposes the same render primitive methods as `OpenGLRenderer`:
+
+| Method | Description |
+|---|---|
+| `render_sphere(name, pos, rot, radius, ...)` | Sphere primitive |
+| `render_box(name, pos, rot, extents, ...)` | Box primitive |
+| `render_capsule(name, pos, rot, radius, half_height, ...)` | Capsule primitive |
+| `render_cylinder(name, pos, rot, radius, half_height, ...)` | Cylinder primitive |
+| `render_cone(name, pos, rot, radius, half_height, ...)` | Cone primitive |
+| `render_mesh(name, points, indices, ...)` | Triangle mesh |
+| `render_points(name, points, radius, ...)` | Point cloud |
+| `render_line_list(name, vertices, indices, ...)` | Unconnected line segments |
+| `render_line_strip(name, vertices, ...)` | Connected polyline |
+| `render_ground(size, plane)` | Ground plane |
+| `render_ref(name, path, pos, rot, scale, ...)` | USD prim reference |
+
+---
+
+## Minimal example
+
+```python
+import warp as wp
+import warp.render
+import numpy as np
+
+wp.init()
+
+renderer = warp.render.OpenGLRenderer(fps=60, up_axis="Y")
+
+# Simple sphere bouncing animation
+t = 0.0
+while renderer.is_running():
+    renderer.begin_frame(t)
+
+    y = abs(np.sin(t * 2.0))  # bounce height
+    renderer.render_sphere(name="ball", pos=(0.0, y, 0.0), rot=(0, 0, 0, 1), radius=0.2)
+    renderer.render_ground()
+
+    renderer.end_frame()
+    renderer.render()
+    t += 1.0 / 60.0
+```
+
+### Exporting to USD
+
+```python
+import warp as wp
+import warp.render
+
+wp.init()
+
+renderer = warp.render.UsdRenderer("output.usda", fps=24)
+
+for frame in range(100):
+    t = frame / 24.0
+    renderer.begin_frame(t)
+
+    renderer.render_sphere(
+        name="sphere",
+        pos=(0.0, float(frame) * 0.01, 0.0),
+        rot=(0, 0, 0, 1),
+        radius=0.5,
+        color=(0.8, 0.3, 0.2),
+    )
+
+    renderer.end_frame()
+
+renderer.save()
+print("Saved output.usda")
+```
+
+---
+
+## CUDA–OpenGL interoperability
+
+`wp.RegisteredGLBuffer` wraps an OpenGL buffer and registers it with CUDA, enabling Warp kernels to write directly into OpenGL vertex/index buffers without a CPU round-trip.
+
+```python
+import warp as wp
+
+# Register an existing OpenGL buffer for CUDA access
+cuda_buf = wp.RegisteredGLBuffer(gl_buffer_id, device="cuda:0")
+
+# Map as a Warp array and launch a kernel to fill it
+with cuda_buf.mapped(dtype=wp.vec3, shape=(n_vertices,)) as arr:
+    wp.launch(fill_positions, dim=n_vertices, inputs=[arr], device="cuda:0")
+```

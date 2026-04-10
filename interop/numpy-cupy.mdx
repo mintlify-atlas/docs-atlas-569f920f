@@ -1,0 +1,296 @@
+---
+title: "NumPy and CuPy Array Interoperability"
+description: "Use NumPy and CuPy arrays directly in NVIDIA Warp kernels via standard array protocols, with zero-copy DLPack support and full data type mapping."
+keywords: ["warp numpy", "warp cupy", "array interface", "cuda array interface", "dlpack", "from_dlpack", "to_dlpack", "from_numpy", "interoperability"]
+---
+
+NVIDIA Warp can consume NumPy and CuPy arrays without copying data by honoring the standard Python array protocols. This page covers the `__array__`, `__array_interface__`, and `__cuda_array_interface__` protocols, how to convert Warp arrays back to NumPy, how to create Warp arrays from NumPy inputs, DLPack interoperability, and data type mapping between NumPy and Warp.
+
+## Passing NumPy arrays to Warp kernels
+
+NumPy arrays implement `__array_interface__` (CPU) and `__array__` (general). Warp checks for these protocols when you pass external objects to `wp.launch()`, so you can use NumPy arrays directly on the CPU without any explicit conversion:
+
+```python
+import numpy as np
+import warp as wp
+
+@wp.kernel
+def saxpy(x: wp.array(dtype=float), y: wp.array(dtype=float), a: float):
+    i = wp.tid()
+    y[i] = a * x[i] + y[i]
+
+n = 1024
+x = np.arange(n, dtype=np.float32)
+y = np.ones(n, dtype=np.float32)
+
+wp.launch(saxpy, dim=n, inputs=[x, y, 1.0], device="cpu")
+# y is now modified in-place
+```
+
+<Note>
+Direct NumPy array passing works only on the CPU device. The arrays must be contiguous. For GPU workflows, use CuPy or convert to a Warp array first.
+</Note>
+
+## Passing CuPy arrays to Warp kernels
+
+CuPy arrays implement `__cuda_array_interface__`, the GPU counterpart to NumPy's `__array_interface__`. Warp accepts any object with this protocol directly:
+
+```python
+import cupy as cp
+import warp as wp
+
+@wp.kernel
+def saxpy(x: wp.array(dtype=float), y: wp.array(dtype=float), a: float):
+    i = wp.tid()
+    y[i] = a * x[i] + y[i]
+
+n = 1024
+
+with cp.cuda.Device(0):
+    x = cp.arange(n, dtype=cp.float32)
+    y = cp.ones(n, dtype=cp.float32)
+
+wp.launch(saxpy, dim=n, inputs=[x, y, 1.0], device="cuda:0")
+```
+
+<Warning>
+The CuPy device and the Warp launch device must match. If you allocate a CuPy array on device 0, pass `device="cuda:0"` to `wp.launch()`.
+</Warning>
+
+Similarly, Warp GPU arrays expose `__cuda_array_interface__`, so CuPy can consume them directly:
+
+```python
+import cupy as cp
+import warp as wp
+
+w = wp.zeros(1024, dtype=wp.float32, device="cuda:0")
+
+# CuPy wraps the Warp buffer without copying
+cp_array = cp.asarray(w)
+```
+
+## Passing PyTorch tensors to Warp kernels
+
+PyTorch tensors support both `__array_interface__` (CPU tensors) and `__cuda_array_interface__` (CUDA tensors), so they can be passed directly to `wp.launch()` on the appropriate device:
+
+```python
+import random
+import torch
+import warp as wp
+
+device = "cuda:0"
+
+x = torch.arange(n, dtype=torch.float32, device=device)
+y = torch.ones(n, dtype=torch.float32, device=device)
+
+wp.launch(saxpy, dim=n, inputs=[x, y, 1.0], device=device)
+```
+
+<Note>
+This technique does not propagate gradients. For differentiable workflows use `wp.from_torch()`. See [PyTorch and JAX Interoperability](/interop/pytorch-jax) for details.
+</Note>
+
+## Converting Warp arrays to NumPy
+
+Call `.numpy()` on any Warp array to get a NumPy representation:
+
+- **CPU arrays** return a **zero-copy view** of the underlying memory — no allocation, no data movement.
+- **CUDA arrays** copy the data to a temporary host buffer first, then wrap it in NumPy.
+
+```python
+import warp as wp
+
+# CPU array — zero-copy view
+a_cpu = wp.array([1.0, 2.0, 3.0], dtype=wp.float32, device="cpu")
+a_np = a_cpu.numpy()
+print(a_np)   # [1. 2. 3.]
+
+# CUDA array — copies to host, then returns NumPy
+a_cuda = wp.array([1.0, 2.0, 3.0], dtype=wp.float32, device="cuda:0")
+a_np = a_cuda.numpy()  # device → host copy happens here
+```
+
+CPU Warp arrays also implement `__array_interface__`, so NumPy can wrap them directly:
+
+```python
+w = wp.array([1.0, 2.0, 3.0], dtype=float, device="cpu")
+a = np.array(w)
+print(a)   # [1. 2. 3.]
+```
+
+## Creating Warp arrays from NumPy arrays
+
+Pass a NumPy array as the `data` argument of `wp.array()`, or use `wp.from_numpy()`:
+
+```python
+import numpy as np
+import warp as wp
+
+np_array = np.random.randn(100).astype(np.float32)
+
+# Method 1: wp.array() constructor
+w1 = wp.array(np_array, dtype=wp.float32, device="cpu")
+
+# Method 2: wp.from_numpy()
+w2 = wp.from_numpy(np_array, dtype=wp.float32, device="cpu")
+```
+
+To move data to GPU, specify a CUDA device:
+
+```python
+w_gpu = wp.array(np_array, dtype=wp.float32, device="cuda:0")
+```
+
+## Data type mapping
+
+Warp provides `wp.dtype_to_numpy()` and `wp.dtype_from_numpy()` to convert type identifiers between the two frameworks:
+
+```python
+import numpy as np
+import warp as wp
+
+warp_type = wp.float32
+numpy_type = wp.dtype_to_numpy(warp_type)  # → np.float32
+
+# Create matched arrays
+a = wp.zeros(n, dtype=warp_type)
+b = np.zeros(n, dtype=numpy_type)
+```
+
+The full type correspondence table:
+
+| Warp type | NumPy dtype |
+|---|---|
+| `wp.float16` | `np.float16` |
+| `wp.float32` | `np.float32` |
+| `wp.float64` | `np.float64` |
+| `wp.int8` | `np.int8` |
+| `wp.int16` | `np.int16` |
+| `wp.int32` | `np.int32` |
+| `wp.int64` | `np.int64` |
+| `wp.uint8` | `np.uint8` |
+| `wp.uint16` | `np.uint16` |
+| `wp.uint32` | `np.uint32` |
+| `wp.uint64` | `np.uint64` |
+| `wp.bool` | `np.bool_` |
+
+## Complete workflows
+
+<Tabs>
+  <Tab title="NumPy (CPU)">
+    A full CPU workflow: generate data in NumPy, run a Warp kernel in-place, read back results.
+
+    ```python
+    import numpy as np
+    import warp as wp
+
+    @wp.kernel
+    def scale_add(
+        x: wp.array(dtype=wp.float32),
+        y: wp.array(dtype=wp.float32),
+        alpha: float,
+    ):
+        i = wp.tid()
+        y[i] = alpha * x[i] + y[i]
+
+    n = 4096
+    x_np = np.arange(n, dtype=np.float32)
+    y_np = np.ones(n, dtype=np.float32)
+
+    # Pass NumPy arrays directly — no copy, no conversion
+    wp.launch(scale_add, dim=n, inputs=[x_np, y_np, 2.0], device="cpu")
+
+    # y_np is modified in-place
+    print(y_np[:5])  # [1. 3. 5. 7. 9.]
+    ```
+  </Tab>
+  <Tab title="CuPy (CUDA)">
+    A GPU workflow: allocate on the GPU with CuPy, process with Warp, read back with CuPy.
+
+    ```python
+    import cupy as cp
+    import warp as wp
+
+    @wp.kernel
+    def scale_add(
+        x: wp.array(dtype=wp.float32),
+        y: wp.array(dtype=wp.float32),
+        alpha: float,
+    ):
+        i = wp.tid()
+        y[i] = alpha * x[i] + y[i]
+
+    n = 4096
+
+    with cp.cuda.Device(0):
+        x_cp = cp.arange(n, dtype=cp.float32)
+        y_cp = cp.ones(n, dtype=cp.float32)
+
+        # Pass CuPy arrays directly via __cuda_array_interface__
+        wp.launch(scale_add, dim=n, inputs=[x_cp, y_cp, 2.0], device="cuda:0")
+
+        # Read results via CuPy — no additional transfer needed
+        print(cp.asnumpy(y_cp[:5]))  # [1. 3. 5. 7. 9.]
+    ```
+  </Tab>
+</Tabs>
+
+## DLPack interoperability
+
+Warp supports the DLPack protocol from the Python Array API standard v2022.12. DLPack enables zero-copy sharing with any framework that implements it — PyTorch, JAX, CuPy, and others.
+
+### Importing external arrays into Warp
+
+```python
+import warp as wp
+
+# From any DLPack-compatible array (PyTorch, JAX, CuPy, etc.)
+warp_array = wp.from_dlpack(external_array)
+```
+
+For CUDA arrays, `wp.from_dlpack()` asks the producer to synchronize its current stream with the current Warp stream on that device, ensuring correct ordering.
+
+### Exporting Warp arrays to other frameworks
+
+Use each framework's own `from_dlpack()`:
+
+```python
+import jax.dlpack
+import torch.utils.dlpack
+import paddle.utils.dlpack
+
+warp_array = wp.zeros(64, dtype=wp.float32, device="cuda:0")
+
+jax_array    = jax.dlpack.from_dlpack(warp_array)
+torch_tensor = torch.utils.dlpack.from_dlpack(warp_array)
+paddle_tensor = paddle.utils.dlpack.from_dlpack(warp_array)
+```
+
+For CUDA arrays, the consumer's stream is synchronized with Warp's current stream automatically.
+
+### Explicit PyCapsule exchange (legacy)
+
+Older framework versions may not support the v2022.12 DLPack standard. Use explicit `to_dlpack()` / `from_dlpack()` pairs in that case:
+
+```python
+# Producer creates a PyCapsule; consumer wraps it
+warp_array = wp.from_dlpack(torch.utils.dlpack.to_dlpack(torch_tensor))
+warp_array = wp.from_dlpack(jax.dlpack.to_dlpack(jax_array))
+
+jax_array    = jax.dlpack.from_dlpack(wp.to_dlpack(warp_array))
+torch_tensor = torch.utils.dlpack.from_dlpack(wp.to_dlpack(warp_array))
+```
+
+<Note>
+The explicit PyCapsule approach skips stream synchronization for better performance. Only use it when you can guarantee correct ordering — for example, when both frameworks share the same CUDA stream or when using the synchronous default stream.
+</Note>
+
+### When to use DLPack directly vs. framework helpers
+
+| Scenario | Recommendation |
+|---|---|
+| PyTorch ↔ Warp with gradients | Use `wp.from_torch()` / `wp.to_torch()` |
+| JAX ↔ Warp with gradients | Use `wp.from_jax()` / `wp.to_jax()` |
+| Any framework, no gradients | `wp.from_dlpack()` / `wp.to_dlpack()` |
+| Need maximum performance, same stream | Explicit PyCapsule (`to_dlpack`/`from_dlpack`) |
+| Third-party framework with DLPack | `wp.from_dlpack(external_array)` |

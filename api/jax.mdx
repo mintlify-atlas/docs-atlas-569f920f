@@ -1,0 +1,425 @@
+---
+title: "warp.jax: JAX Framework Integration"
+description: "API reference for warp.jax and warp.jax_experimental, NVIDIA Warp's zero-copy array interop and JAX kernel primitives with gradient support."
+---
+
+NVIDIA Warp provides two complementary modules for JAX integration. `warp.jax` handles zero-copy array conversion between Warp and JAX via DLPack, and exposes device/dtype mapping utilities. `warp.jax_experimental` wraps Warp kernels and Python callables as first-class JAX primitives — supporting `jit`, `vmap`, `grad`, and CUDA graph capture — using JAX's Foreign Function Interface (FFI).
+
+<Note>
+  Both modules must be explicitly imported:
+  - `import warp.jax` (or use the top-level helpers via `import warp as wp`)
+  - `import warp.jax_experimental` (experimental FFI integration)
+</Note>
+
+<Warning>
+  `warp.jax_experimental` is experimental. Its interface may change across Warp and JAX releases. The FFI backend requires JAX 0.5.0 or later.
+</Warning>
+
+---
+
+## warp.jax — Array interop
+
+### wp.to_jax()
+
+Convert a Warp array to a JAX array without copying data (zero-copy via DLPack).
+
+```python
+wp.to_jax(warp_array: wp.array) -> jax.Array
+```
+
+<ParamField path="warp_array" type="wp.array" required>
+  The source Warp array. Must be on a CUDA or CPU device.
+</ParamField>
+
+<ResponseField name="return" type="jax.Array">
+  A JAX array sharing the same memory as the input.
+</ResponseField>
+
+```python
+import warp as wp
+import warp.jax   # registers the interop bridge
+
+wp.init()
+
+w = wp.array([1.0, 2.0, 3.0], dtype=wp.float32, device="cuda")
+j = wp.to_jax(w)           # zero-copy: j and w share memory
+print(j)                   # Array([1., 2., 3.], dtype=float32)
+```
+
+### wp.from_jax()
+
+Convert a JAX array to a Warp array without copying data.
+
+```python
+wp.from_jax(
+    jax_array: jax.Array,
+    dtype: type = None,
+) -> wp.array
+```
+
+<ParamField path="jax_array" type="jax.Array" required>
+  The source JAX array.
+</ParamField>
+<ParamField path="dtype" type="type">
+  Target Warp dtype. Defaults to the Warp equivalent of the JAX array's dtype.
+</ParamField>
+
+<ResponseField name="return" type="wp.array">
+  A Warp array sharing the same memory.
+</ResponseField>
+
+```python
+import jax.numpy as jnp
+import warp as wp
+import warp.jax
+
+j = jnp.ones((1024,), dtype=jnp.float32)
+w = wp.from_jax(j)               # zero-copy Warp view
+wp.launch(my_kernel, dim=1024, inputs=[w], device=w.device)
+result = wp.to_jax(w)            # read back as JAX array
+```
+
+### Device and dtype mapping
+
+<Accordion title="wp.device_to_jax()">
+
+Return the JAX device corresponding to a Warp device.
+
+```python
+wp.device_to_jax(warp_device: wp.DeviceLike) -> jax.Device
+```
+
+```python
+jax_dev = wp.device_to_jax("cuda:0")
+```
+
+</Accordion>
+
+<Accordion title="wp.device_from_jax()">
+
+Return the Warp device corresponding to a JAX device.
+
+```python
+wp.device_from_jax(jax_device: jax.Device) -> wp.Device
+```
+
+</Accordion>
+
+<Accordion title="wp.dtype_to_jax()">
+
+Return the JAX scalar dtype corresponding to a Warp dtype.
+
+```python
+wp.dtype_to_jax(warp_dtype: type) -> jax dtype
+```
+
+Raises `TypeError` if no mapping exists.
+
+</Accordion>
+
+<Accordion title="wp.dtype_from_jax()">
+
+Return the Warp dtype corresponding to a JAX dtype.
+
+```python
+wp.dtype_from_jax(jax_dtype) -> type
+```
+
+</Accordion>
+
+**Supported scalar types:**
+
+| Warp | JAX |
+|---|---|
+| `wp.float16` | `jnp.float16` |
+| `wp.float32` | `jnp.float32` |
+| `wp.float64` | `jnp.float64` |
+| `wp.int8` | `jnp.int8` |
+| `wp.int16` | `jnp.int16` |
+| `wp.int32` | `jnp.int32` |
+| `wp.int64` | `jnp.int64` |
+| `wp.uint8` … `wp.uint64` | `jnp.uint8` … `jnp.uint64` |
+| `wp.bool` | `jnp.bool_` |
+
+---
+
+## warp.jax_experimental — JAX primitives
+
+`warp.jax_experimental` provides two main wrappers:
+
+- **`jax_kernel`** — wraps a single Warp kernel as a JAX callable.
+- **`jax_callable`** — wraps a Python function that launches multiple Warp kernels as a JAX callable.
+
+Both support `jax.jit`, `jax.vmap`, and optional CUDA graph capture. `jax_kernel` also supports `jax.grad` when `enable_backward=True`.
+
+### jax_kernel()
+
+Wrap a single Warp kernel as a JAX callable.
+
+```python
+warp.jax_experimental.jax_kernel(
+    kernel: wp.Kernel,
+    num_outputs: int = 1,
+    vmap_method: str = "broadcast_all",
+    launch_dims=None,
+    output_dims=None,
+    in_out_argnames: list[str] = None,
+    enable_backward: bool = False,
+    has_side_effect: bool = False,
+) -> Callable
+```
+
+<ParamField path="kernel" type="wp.Kernel" required>
+  A Warp kernel decorated with `@wp.kernel`.
+</ParamField>
+<ParamField path="num_outputs" type="int">
+  Number of output arguments (including in-out arguments).
+</ParamField>
+<ParamField path="vmap_method" type="str">
+  How the callback behaves under `jax.vmap`. Defaults to `"broadcast_all"`.
+</ParamField>
+<ParamField path="launch_dims">
+  Default kernel launch dimensions. If `None`, inferred from the shape of the first array argument.
+</ParamField>
+<ParamField path="output_dims">
+  Default output array dimensions. If `None`, inferred from `launch_dims`.
+</ParamField>
+<ParamField path="in_out_argnames" type="list[str]">
+  Names of arguments that act as both inputs and outputs (aliased buffers). Not supported with `enable_backward=True`.
+</ParamField>
+<ParamField path="enable_backward" type="bool">
+  Enable automatic differentiation via `jax.grad`. Uses the Warp adjoint kernel.
+</ParamField>
+<ParamField path="has_side_effect" type="bool">
+  Mark the call as having side effects so XLA does not elide it even when outputs are unused.
+</ParamField>
+
+<ResponseField name="return" type="Callable">
+  A JAX-compatible callable. When `enable_backward=True`, it is wrapped with `jax.custom_vjp`.
+</ResponseField>
+
+**Limitations:**
+- All array arguments must be contiguous.
+- Scalar arguments must be static values in JAX (not traced variables).
+- Input and in-out arguments must precede output arguments in the kernel definition.
+- Only the CUDA backend is supported.
+
+```python
+import warp as wp
+import warp.jax_experimental
+import jax
+import jax.numpy as jnp
+
+@wp.kernel
+def scale_kernel(
+    x: wp.array(dtype=wp.float32),
+    scale: float,
+    out: wp.array(dtype=wp.float32),
+):
+    i = wp.tid()
+    out[i] = x[i] * scale
+
+# Wrap as a JAX primitive (1 output argument)
+jax_scale = warp.jax_experimental.jax_kernel(scale_kernel, num_outputs=1)
+
+@jax.jit
+def run(x):
+    return jax_scale(x, 2.0)
+
+x = jnp.ones((1024,), dtype=jnp.float32)
+out = run(x)
+print(out)  # [2., 2., ..., 2.]
+```
+
+### jax_callable()
+
+Wrap a Python function that launches one or more Warp kernels as a JAX callable. Provides more control than `jax_kernel`, including CUDA graph capture modes.
+
+```python
+warp.jax_experimental.jax_callable(
+    func: Callable,
+    num_outputs: int = 1,
+    graph_mode: GraphMode = GraphMode.JAX,
+    vmap_method: str | None = "broadcast_all",
+    output_dims=None,
+    in_out_argnames: list[str] = None,
+    stage_in_argnames: list[str] = None,
+    stage_out_argnames: list[str] = None,
+    graph_cache_max: int | None = None,
+    has_side_effect: bool = False,
+) -> Callable
+```
+
+<ParamField path="func" type="Callable" required>
+  A Python function with Warp-style type annotations on its arguments. The function launches Warp kernels internally.
+</ParamField>
+<ParamField path="graph_mode" type="GraphMode">
+  CUDA graph capture mode. See `GraphMode` below.
+</ParamField>
+<ParamField path="output_dims">
+  Default dimensions for output arrays.
+</ParamField>
+<ParamField path="stage_in_argnames" type="list[str]">
+  Input arguments to copy into staging buffers when using `GraphMode.WARP_STAGED*`.
+</ParamField>
+<ParamField path="graph_cache_max" type="int">
+  Maximum number of cached CUDA graphs for `GraphMode.WARP`. Defaults to the global setting.
+</ParamField>
+
+```python
+import warp as wp
+import warp.jax_experimental as wjax
+import jax
+
+@wp.kernel
+def add_kernel(a: wp.array(dtype=float), b: wp.array(dtype=float), c: wp.array(dtype=float)):
+    i = wp.tid()
+    c[i] = a[i] + b[i]
+
+def my_add(
+    a: wp.array(dtype=wp.float32),
+    b: wp.array(dtype=wp.float32),
+    c: wp.array(dtype=wp.float32),
+):
+    wp.launch(add_kernel, dim=a.shape[0], inputs=[a, b], outputs=[c])
+
+jax_add = wjax.jax_callable(my_add, num_outputs=1)
+
+@jax.jit
+def run(a, b):
+    return jax_add(a, b)
+```
+
+### GraphMode
+
+Controls CUDA graph capture behavior for `jax_callable`.
+
+```python
+class warp.jax_experimental.GraphMode(IntEnum):
+    NONE         = 0   # Disable graph capture
+    JAX          = 1   # Let JAX capture (default; composable with outer captures)
+    WARP         = 2   # Let Warp capture; replays on matching buffer addresses
+    WARP_STAGED  = 3   # Warp capture with staging buffers; memcpy inside graph
+    WARP_STAGED_EX = 4 # Warp capture with staging buffers; memcpy outside graph
+```
+
+| Mode | Use case |
+|---|---|
+| `NONE` | Operations incompatible with CUDA graphs (host sync, dynamic allocation) |
+| `JAX` | Default; integrates with JAX's own graph capture |
+| `WARP` | Conditional graph nodes or other JAX-incompatible patterns |
+| `WARP_STAGED` / `WARP_STAGED_EX` | When buffer addresses change between calls |
+
+### Graph cache helpers
+
+```python
+# Get/set the global default for jax_callable graph cache size
+warp.jax_experimental.get_jax_callable_default_graph_cache_max() -> int | None
+warp.jax_experimental.set_jax_callable_default_graph_cache_max(value: int | None)
+
+# Clear all cached graphs for a specific jax_callable
+warp.jax_experimental.clear_jax_callable_graph_cache(func: Callable)
+```
+
+### register_ffi_callback()
+
+Low-level registration for functions that don't use Warp-style type annotations.
+
+```python
+warp.jax_experimental.register_ffi_callback(
+    name: str,
+    callback: Callable,
+    platform: str = "CUDA",
+)
+```
+
+---
+
+## Complete JAX + Warp workflow
+
+The example below shows a differentiable Warp kernel used inside a JAX training loop:
+
+```python
+import warp as wp
+import warp.jax
+import warp.jax_experimental as wjax
+import jax
+import jax.numpy as jnp
+
+wp.init()
+
+# A simple differentiable Warp kernel: out = x^2
+@wp.kernel
+def square(
+    x: wp.array(dtype=wp.float32),
+    out: wp.array(dtype=wp.float32),
+):
+    i = wp.tid()
+    out[i] = x[i] * x[i]
+
+# Wrap with autodiff support
+jax_square = wjax.jax_kernel(square, num_outputs=1, enable_backward=True)
+
+@jax.jit
+def loss_fn(x: jax.Array) -> jax.Array:
+    out = jax_square(x)
+    return jnp.sum(out)
+
+# Gradient: d(sum(x^2))/dx = 2*x
+grad_fn = jax.grad(loss_fn)
+
+x = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
+g = grad_fn(x)
+print(g)   # [2. 4. 6.]
+
+# Optimization loop using JAX optax-style update
+lr = 0.1
+for step in range(50):
+    g = grad_fn(x)
+    x = x - lr * g
+
+print(f"Final x: {x}")   # converges toward 0
+```
+
+### Mixing Warp simulation with JAX training
+
+```python
+import warp as wp
+import warp.jax
+import warp.jax_experimental as wjax
+import jax
+import jax.numpy as jnp
+import optax
+
+@wp.kernel
+def simulate_step(
+    positions: wp.array(dtype=wp.vec3),
+    velocities: wp.array(dtype=wp.vec3),
+    dt: float,
+    new_positions: wp.array(dtype=wp.vec3),
+):
+    i = wp.tid()
+    new_positions[i] = positions[i] + velocities[i] * dt
+
+jax_simulate = wjax.jax_kernel(simulate_step, num_outputs=1, enable_backward=True)
+
+@jax.jit
+def step_loss(positions, velocities, targets):
+    new_pos = jax_simulate(positions, velocities, 0.01)
+    return jnp.mean(jnp.sum((new_pos - targets) ** 2, axis=-1))
+
+optimizer = optax.adam(0.01)
+
+# Initialize
+positions  = jnp.zeros((64, 3), dtype=jnp.float32)
+velocities = jnp.ones((64, 3), dtype=jnp.float32)
+targets    = jnp.ones((64, 3), dtype=jnp.float32) * 0.5
+opt_state  = optimizer.init(velocities)
+
+for step in range(100):
+    loss, grads = jax.value_and_grad(step_loss, argnums=1)(positions, velocities, targets)
+    updates, opt_state = optimizer.update(grads, opt_state)
+    velocities = optax.apply_updates(velocities, updates)
+    if step % 10 == 0:
+        print(f"Step {step:3d}, loss = {loss:.6f}")
+```

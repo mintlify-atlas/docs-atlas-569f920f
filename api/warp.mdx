@@ -1,0 +1,821 @@
+---
+title: "warp Module API Reference"
+description: "Complete reference for the warp module's public API: initialization, kernel decorators, launch, device management, streams, autodiff, and spatial structures."
+keywords: ["warp", "api", "kernel", "launch", "device", "CUDA", "autodiff", "tape"]
+---
+
+The `warp` module is the top-level namespace for NVIDIA Warp, a Python framework that JIT-compiles Python functions to high-performance GPU and CPU kernels. This page documents every public symbol exported by `import warp as wp`, organized by functional area.
+
+<Note>
+  Call `wp.init()` before any other API call. Most functions call it automatically, but explicit initialization is best practice.
+</Note>
+
+---
+
+## Initialization
+
+### `wp.init()`
+
+```python
+wp.init() -> None
+```
+
+Initialize the Warp runtime. Loads the native library, enumerates CUDA devices, and prepares the JIT compiler. Raises an exception if initialization fails.
+
+Call this once before using any other Warp API. All other Warp functions call `init()` internally if it has not been called yet.
+
+```python
+import warp as wp
+
+wp.init()
+print(wp.is_cuda_available())  # True if a CUDA-capable GPU is present
+```
+
+---
+
+### `wp.is_cuda_available()`
+
+```python
+wp.is_cuda_available() -> bool
+```
+
+Return `True` if at least one CUDA-capable GPU is detected and the CUDA driver meets the minimum version requirement.
+
+---
+
+### `wp.is_cpu_available()`
+
+```python
+wp.is_cpu_available() -> bool
+```
+
+Return `True` if the CPU device is available (always `True` after successful initialization).
+
+---
+
+### `wp.print_diagnostics()`
+
+```python
+wp.print_diagnostics() -> dict
+```
+
+Print a comprehensive snapshot of the Warp build and runtime environment to stdout. Useful for bug reports and CI diagnostics. Returns a dictionary containing all reported information for programmatic access.
+
+```python
+info = wp.print_diagnostics()
+print(info["warp_python"])   # e.g. "1.5.0"
+print(info["cuda_devices"])  # list of detected GPU names
+```
+
+---
+
+## Kernel programming
+
+Warp kernels and device functions are defined by decorating regular Python functions. The compiler analyzes type annotations to generate native CUDA or CPU code.
+
+### `@wp.kernel`
+
+```python
+@wp.kernel
+def my_kernel(arg1: wp.array(dtype=float), arg2: float):
+    ...
+```
+
+Decorator that marks a Python function as a Warp kernel. Kernels run in parallel — one invocation per thread — and cannot return values. All arguments must be type-annotated with Warp types.
+
+<Note>
+  Kernels cannot call Python functions directly. They may only call other `@wp.func`-decorated functions and Warp built-ins.
+</Note>
+
+```python
+import warp as wp
+
+@wp.kernel
+def scale(x: wp.array(dtype=float), s: float):
+    i = wp.tid()
+    x[i] = x[i] * s
+```
+
+---
+
+### `@wp.func`
+
+```python
+@wp.func
+def my_func(x: float) -> float:
+    ...
+```
+
+Decorator that marks a Python function as a Warp device function. Device functions can be called from kernels or other device functions, but not from host Python code directly. All arguments and the return type must be annotated.
+
+```python
+@wp.func
+def relu(x: float) -> float:
+    return wp.max(x, 0.0)
+
+@wp.kernel
+def apply_relu(arr: wp.array(dtype=float)):
+    i = wp.tid()
+    arr[i] = relu(arr[i])
+```
+
+---
+
+### `@wp.func_grad`
+
+```python
+@wp.func_grad(my_func)
+def my_func_grad(x: float, adj_ret: float, adj_x: wp.array(dtype=float)):
+    ...
+```
+
+Register a custom gradient function for a `@wp.func`-decorated function. The custom gradient is used during the backward pass of `wp.Tape`.
+
+---
+
+### `@wp.struct`
+
+```python
+@wp.struct
+class MyStruct:
+    position: wp.vec3
+    velocity: wp.vec3
+    mass: float
+```
+
+Decorator that defines a Warp struct. Struct fields must be annotated with Warp types. Structs can be used as kernel arguments or array element types.
+
+```python
+@wp.struct
+class Particle:
+    pos: wp.vec3
+    vel: wp.vec3
+
+particles = wp.zeros(1000, dtype=Particle, device="cuda")
+```
+
+---
+
+### `@wp.overload`
+
+```python
+@wp.overload
+def my_func(x: wp.vec3) -> wp.vec3:
+    ...
+
+@wp.overload
+def my_func(x: wp.vec4) -> wp.vec4:
+    ...
+```
+
+Register an additional overload for a `@wp.func`-decorated function. Warp resolves the correct overload at compile time based on argument types.
+
+---
+
+### `wp.static`
+
+```python
+wp.static(expr)
+```
+
+Evaluate a Python expression at kernel compile time and embed the result as a compile-time constant. Useful for loop bounds and conditional compilation based on Python values.
+
+```python
+NUM_DIMS = 3
+
+@wp.kernel
+def count(out: wp.array(dtype=int)):
+    i = wp.tid()
+    out[i] = wp.static(NUM_DIMS)
+```
+
+---
+
+### `wp.grad`
+
+Access the gradient of a Warp array. Equivalent to `arr.grad`. Used when manually constructing backward passes outside of `wp.Tape`.
+
+---
+
+## Kernel execution
+
+### `wp.launch()`
+
+```python
+wp.launch(
+    kernel,
+    dim: int | Sequence[int],
+    inputs: Sequence = [],
+    outputs: Sequence = [],
+    adj_inputs: Sequence = [],
+    adj_outputs: Sequence = [],
+    device: DeviceLike = None,
+    stream: Stream | None = None,
+    adjoint: bool = False,
+    record_tape: bool = True,
+    record_cmd: bool = False,
+    max_blocks: int = 0,
+    block_dim: int = 256,
+) -> None | Launch
+```
+
+Launch a Warp kernel. Kernel launches are asynchronous with respect to the calling Python thread.
+
+<ParamField path="kernel" type="Kernel" required>
+  A function decorated with `@wp.kernel`.
+</ParamField>
+
+<ParamField path="dim" type="int | Sequence[int]" required>
+  Number of threads to launch. Can be a scalar (1D) or a sequence of up to four integers (multi-dimensional grid).
+</ParamField>
+
+<ParamField path="inputs" type="Sequence" default="[]">
+  Positional arguments passed to the kernel (combined with `outputs` to form the full argument list).
+</ParamField>
+
+<ParamField path="outputs" type="Sequence" default="[]">
+  Output arguments passed to the kernel (optional — provided for clarity; combined with `inputs`).
+</ParamField>
+
+<ParamField path="device" type="DeviceLike" default="None">
+  Target device. Defaults to the current default device.
+</ParamField>
+
+<ParamField path="stream" type="Stream | None" default="None">
+  CUDA stream to launch on. If provided, `device` is inferred from the stream.
+</ParamField>
+
+<ParamField path="block_dim" type="int" default="256">
+  Number of CUDA threads per block. Always 1 on CPU devices.
+</ParamField>
+
+<ParamField path="max_blocks" type="int" default="0">
+  Maximum number of CUDA thread blocks. Use 0 for the hardware maximum.
+</ParamField>
+
+<ParamField path="record_cmd" type="bool" default="False">
+  When `True`, return a `Launch` object instead of executing immediately. Call `launch.launch()` to execute later.
+</ParamField>
+
+```python
+@wp.kernel
+def add(a: wp.array(dtype=float), b: wp.array(dtype=float), out: wp.array(dtype=float)):
+    i = wp.tid()
+    out[i] = a[i] + b[i]
+
+n = 1024
+a = wp.ones(n, dtype=float, device="cuda")
+b = wp.ones(n, dtype=float, device="cuda")
+out = wp.zeros(n, dtype=float, device="cuda")
+
+wp.launch(add, dim=n, inputs=[a, b, out], device="cuda")
+```
+
+---
+
+### `wp.launch_tiled()`
+
+```python
+wp.launch_tiled(
+    kernel,
+    *,
+    dim: Sequence[int],
+    inputs: Sequence = [],
+    outputs: Sequence = [],
+    block_dim: int,
+    device: DeviceLike = None,
+    **kwargs,
+) -> None
+```
+
+Launch a kernel with an implicit trailing dimension equal to `block_dim`. Use this for tile-based kernels where each grid element has a full thread block.
+
+```python
+@wp.kernel
+def tiled_op(data: wp.array2d(dtype=float)):
+    i, j = wp.tid()
+    data[i, j] = data[i, j] * 2.0
+
+wp.launch_tiled(tiled_op, dim=[M, N], inputs=[data], block_dim=64)
+```
+
+---
+
+### `wp.synchronize()`
+
+```python
+wp.synchronize() -> None
+```
+
+Synchronize all CUDA devices. Blocks until all pending kernel launches and memory operations on every device have completed.
+
+<Tip>
+  Prefer `wp.synchronize_device()` when you only need to synchronize a single device, as it has lower overhead.
+</Tip>
+
+---
+
+### `wp.synchronize_device()`
+
+```python
+wp.synchronize_device(device: DeviceLike = None) -> None
+```
+
+Synchronize a single CUDA device. Blocks until all pending operations on the specified device have completed.
+
+---
+
+### `wp.get_suggested_block_size()`
+
+```python
+wp.get_suggested_block_size(kernel, *args) -> int
+```
+
+Query the CUDA occupancy API to return the suggested thread block size for a kernel and its arguments.
+
+---
+
+## Device management
+
+### `wp.Device`
+
+Represents a compute device (CPU or CUDA GPU). Instances are returned by device query functions and accepted wherever a `DeviceLike` is expected.
+
+Key attributes:
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `alias` | `str` | Device identifier string, e.g. `"cuda:0"` or `"cpu"` |
+| `is_cuda` | `bool` | `True` for CUDA devices |
+| `is_cpu` | `bool` | `True` for the CPU device |
+| `ordinal` | `int` | CUDA device ordinal (`-1` for CPU) |
+| `name` | `str` | Human-readable device name |
+| `total_memory` | `int` | Total device memory in bytes |
+
+---
+
+### `wp.ScopedDevice`
+
+```python
+with wp.ScopedDevice("cuda:0"):
+    # all operations in this block default to cuda:0
+    arr = wp.zeros(1000, dtype=float)
+```
+
+Context manager that temporarily changes the default device for the duration of the `with` block.
+
+---
+
+### `wp.get_devices()`
+
+```python
+wp.get_devices() -> list[Device]
+```
+
+Return all available devices including CPU and all CUDA GPUs.
+
+---
+
+### `wp.get_cuda_devices()`
+
+```python
+wp.get_cuda_devices() -> list[Device]
+```
+
+Return all available CUDA devices.
+
+---
+
+### `wp.get_cuda_device()`
+
+```python
+wp.get_cuda_device(ordinal: int = 0) -> Device
+```
+
+Return the CUDA device with the given ordinal.
+
+---
+
+### `wp.get_device()`
+
+```python
+wp.get_device(ident: DeviceLike = None) -> Device
+```
+
+Resolve a `DeviceLike` value (string alias, ordinal, or `Device` object) to a `Device` instance. Returns the current default device when `ident` is `None`.
+
+---
+
+### `wp.set_device()`
+
+```python
+wp.set_device(ident: DeviceLike) -> None
+```
+
+Set the default device for subsequent operations.
+
+---
+
+### `wp.get_preferred_device()`
+
+```python
+wp.get_preferred_device() -> Device
+```
+
+Return the preferred device: the first CUDA device if available, otherwise the CPU.
+
+---
+
+### `wp.get_cuda_device_count()`
+
+```python
+wp.get_cuda_device_count() -> int
+```
+
+Return the number of available CUDA devices.
+
+---
+
+### `wp.synchronize_device()`
+
+```python
+wp.synchronize_device(device: DeviceLike = None) -> None
+```
+
+Synchronize a specific device.
+
+---
+
+## CUDA streams
+
+Streams allow concurrent kernel execution and fine-grained synchronization on CUDA devices.
+
+### `wp.Stream`
+
+Represents a CUDA stream on a specific device. Kernels launched without an explicit stream use the device's default stream.
+
+```python
+stream = wp.Stream(device="cuda:0")
+wp.launch(my_kernel, dim=n, inputs=[arr], stream=stream)
+wp.synchronize_stream(stream)
+```
+
+---
+
+### `wp.ScopedStream`
+
+```python
+with wp.ScopedStream(stream):
+    wp.launch(kernel_a, ...)
+    wp.launch(kernel_b, ...)
+```
+
+Context manager that sets the current stream for the duration of the `with` block.
+
+---
+
+### `wp.get_stream()`
+
+```python
+wp.get_stream(device: DeviceLike = None) -> Stream
+```
+
+Return the current CUDA stream for the given device.
+
+---
+
+### `wp.set_stream()`
+
+```python
+wp.set_stream(stream: Stream, device: DeviceLike = None) -> None
+```
+
+Set the current CUDA stream for the given device.
+
+---
+
+### `wp.synchronize_stream()`
+
+```python
+wp.synchronize_stream(stream: Stream | None = None) -> None
+```
+
+Block until all operations on the given stream complete.
+
+---
+
+### `wp.wait_stream()`
+
+```python
+wp.wait_stream(stream: Stream, other: Stream) -> None
+```
+
+Insert a stream dependency: `stream` will wait until all work submitted to `other` has completed before proceeding.
+
+---
+
+## Module management
+
+Warp compiles Python modules on demand. These functions give explicit control over compilation and caching.
+
+### `wp.load_module()`
+
+```python
+wp.load_module(
+    module=None,
+    device: DeviceLike = None,
+    unload: bool = False,
+    recursive: bool = False,
+) -> None
+```
+
+Force the specified Python module (or the calling module if `None`) to be compiled and loaded for the given device.
+
+<ParamField path="module" type="module | str | None" default="None">
+  The Python module containing Warp kernels to compile. Defaults to the caller's module.
+</ParamField>
+
+<ParamField path="device" type="DeviceLike" default="None">
+  Target device. Defaults to all available devices if `None`.
+</ParamField>
+
+<ParamField path="recursive" type="bool" default="False">
+  If `True`, recursively load all sub-modules.
+</ParamField>
+
+---
+
+### `wp.force_load()`
+
+```python
+wp.force_load(
+    module=None,
+    device: DeviceLike = None,
+) -> None
+```
+
+Force recompilation and reload of the module, bypassing any cached artifacts.
+
+---
+
+### `wp.set_module_options()`
+
+```python
+wp.set_module_options(options: dict[str, Any], module=None) -> None
+```
+
+Set per-module compilation options. Options apply to the specified module or the calling module if `None`.
+
+Common options:
+
+| Option | Type | Description |
+|--------|------|-------------|
+| `"fast_math"` | `bool` | Enable fast floating-point math |
+| `"enable_backward"` | `bool` | Generate backward (adjoint) kernels |
+| `"lineinfo"` | `bool` | Include line info in PTX for profiling |
+
+```python
+wp.set_module_options({"fast_math": True, "enable_backward": False})
+```
+
+---
+
+### `wp.get_module_options()`
+
+```python
+wp.get_module_options(module=None) -> dict[str, Any]
+```
+
+Return the current compilation options for the given module.
+
+---
+
+## Spatial structures
+
+These classes represent GPU-accelerated spatial data structures used for collision detection and proximity queries.
+
+### `wp.Bvh`
+
+Bounding volume hierarchy for ray and AABB queries. Typically used with triangle meshes or custom bounding boxes.
+
+```python
+lowers = wp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=wp.vec3, device="cuda")
+uppers = wp.array([[1.0, 1.0, 1.0], [2.0, 1.0, 1.0]], dtype=wp.vec3, device="cuda")
+bvh = wp.Bvh(lowers, uppers)
+```
+
+Key attributes: `id` (uint64 handle passed into kernels), `lowers`, `uppers`.
+
+---
+
+### `wp.Mesh`
+
+Triangle mesh for point, ray, and AABB proximity queries. Supports signed distance and winding-number queries.
+
+```python
+mesh = wp.Mesh(
+    points=wp.array(vertices, dtype=wp.vec3, device="cuda"),
+    indices=wp.array(triangles, dtype=int, device="cuda"),
+)
+```
+
+Key attributes: `id`, `points`, `indices`, `velocities`.
+
+---
+
+### `wp.HashGrid`
+
+Spatial hash grid for neighborhood queries. Accelerates nearest-neighbor and radius searches in particle simulations.
+
+```python
+grid = wp.HashGrid(dim_x=128, dim_y=128, dim_z=128, device="cuda")
+grid.build(points, radius)
+```
+
+---
+
+### `wp.Volume`
+
+Sparse NanoVDB volume for volumetric data. Supports lookup by world-space coordinates inside kernels.
+
+```python
+volume = wp.Volume.load_from_nvdb("density.nvdb", device="cuda")
+```
+
+---
+
+## Textures
+
+Hardware-interpolated texture objects for 1D, 2D, and 3D data.
+
+### `wp.Texture` / `wp.Texture2D` / `wp.Texture3D`
+
+```python
+tex = wp.Texture2D(
+    data=wp.array(...),
+    filter_mode=wp.TextureFilterMode.Linear,
+    address_mode=wp.TextureAddressMode.Clamp,
+)
+```
+
+Textures provide hardware-accelerated bilinear or trilinear filtering and wrap/clamp address modes. Access textures inside kernels using `wp.texture_sample_*` built-in functions.
+
+---
+
+## Automatic differentiation
+
+### `wp.Tape`
+
+```python
+tape = wp.Tape()
+
+with tape:
+    wp.launch(forward_kernel, dim=n, inputs=[x], outputs=[y])
+
+tape.backward(loss=y)
+
+print(x.grad)  # gradient of the loss with respect to x
+```
+
+Records kernel launches and computes reverse-mode gradients via `tape.backward()`.
+
+**Constructor:** `wp.Tape()` — no arguments.
+
+**Key methods:**
+
+| Method | Description |
+|--------|-------------|
+| `tape.backward(loss=None, grads=None)` | Run the backward pass. Provide a scalar `loss` array or a `grads` dict mapping arrays to incoming gradients. |
+| `tape.zero()` | Zero all gradient arrays tracked by this tape. |
+| `tape.reset()` | Clear the recorded launch history and free gradient arrays. |
+
+<ParamField path="loss" type="wp.array | None" default="None">
+  A single-element array containing the scalar loss. Its gradient is initialized to 1.0 before the backward pass.
+</ParamField>
+
+<ParamField path="grads" type="dict[wp.array, wp.array] | None" default="None">
+  A dictionary mapping arrays to their incoming gradient arrays. Use instead of `loss` for non-scalar outputs.
+</ParamField>
+
+```python
+@wp.kernel
+def square(x: wp.array(dtype=float), y: wp.array(dtype=float)):
+    i = wp.tid()
+    y[i] = x[i] * x[i]
+
+x = wp.array([1.0, 2.0, 3.0], dtype=float, device="cuda", requires_grad=True)
+y = wp.zeros_like(x)
+
+tape = wp.Tape()
+with tape:
+    wp.launch(square, dim=3, inputs=[x], outputs=[y])
+
+tape.backward(grads={y: wp.ones_like(y)})
+print(x.grad.numpy())  # [2. 4. 6.]
+```
+
+---
+
+## Array allocation
+
+Convenience functions for creating Warp arrays. See [Warp Type System](/api/types) for the full `wp.array` constructor.
+
+| Function | Description |
+|----------|-------------|
+| `wp.zeros(shape, dtype, device)` | Allocate a zero-initialized array |
+| `wp.ones(shape, dtype, device)` | Allocate a one-initialized array |
+| `wp.full(shape, value, dtype, device)` | Allocate an array filled with `value` |
+| `wp.empty(shape, dtype, device)` | Allocate an uninitialized array |
+| `wp.zeros_like(src)` | Zero-initialized copy matching `src`'s shape and dtype |
+| `wp.ones_like(src)` | One-initialized copy matching `src`'s shape and dtype |
+| `wp.full_like(src, value)` | `value`-filled copy matching `src` |
+| `wp.clone(src)` | Deep copy of `src` including data |
+| `wp.copy(dest, src)` | Copy data from `src` into `dest` |
+
+```python
+a = wp.zeros(shape=(1024, 3), dtype=wp.vec3, device="cuda")
+b = wp.ones_like(a)
+c = wp.clone(a, device="cpu")
+```
+
+---
+
+## CUDA events
+
+CUDA events provide fine-grained timing and stream synchronization.
+
+| Symbol | Description |
+|--------|-------------|
+| `wp.Event` | A CUDA event object |
+| `wp.record_event(event, stream)` | Record the event on a stream |
+| `wp.wait_event(stream, event)` | Make a stream wait on an event |
+| `wp.synchronize_event(event)` | Block until the event completes |
+| `wp.get_event_elapsed_time(start, end)` | Elapsed time in milliseconds between two events |
+
+---
+
+## Constants
+
+Mathematical constants available in both host code and kernels:
+
+| Symbol | Value |
+|--------|-------|
+| `wp.pi` / `wp.PI` | π ≈ 3.14159265 |
+| `wp.tau` / `wp.TAU` | 2π ≈ 6.28318530 |
+| `wp.e` / `wp.E` | e ≈ 2.71828182 |
+| `wp.inf` / `wp.INF` | Positive infinity |
+| `wp.nan` / `wp.NAN` | Not-a-number |
+| `wp.half_pi` / `wp.HALF_PI` | π/2 |
+| `wp.log2e` / `wp.LOG2E` | log₂(e) |
+| `wp.ln2` / `wp.LN2` | ln(2) |
+
+---
+
+## Framework interoperability
+
+Warp provides zero-copy conversion utilities for popular ML frameworks.
+
+<AccordionGroup>
+  <Accordion title="NumPy">
+    ```python
+    import numpy as np
+
+    arr = wp.array(np.ones((4, 4), dtype=np.float32), device="cpu")
+    np_arr = arr.numpy()
+
+    wp.dtype_from_numpy(np.float32)  # -> wp.float32
+    wp.from_numpy(np_arr, dtype=wp.float32, device="cpu")
+    ```
+  </Accordion>
+
+  <Accordion title="PyTorch">
+    ```python
+    import torch
+
+    t = torch.ones(1024, device="cuda")
+    arr = wp.from_torch(t, dtype=wp.float32)
+    t2 = wp.to_torch(arr)
+
+    # Stream interop
+    stream = wp.stream_from_torch(torch.cuda.current_stream())
+    ```
+  </Accordion>
+
+  <Accordion title="JAX">
+    ```python
+    import jax.numpy as jnp
+
+    x = jnp.ones((128,))
+    arr = wp.from_jax(x)
+    x2 = wp.to_jax(arr)
+    ```
+  </Accordion>
+
+  <Accordion title="DLPack">
+    ```python
+    # Any DLPack-compatible framework
+    arr = wp.from_dlpack(external_tensor)
+    capsule = wp.to_dlpack(arr)
+    ```
+  </Accordion>
+</AccordionGroup>

@@ -1,0 +1,287 @@
+---
+title: "Frequently Asked Questions about Warp"
+description: "Answers to common questions about NVIDIA Warp, covering installation, language support, performance, interoperability, and debugging."
+---
+
+This page collects the most common questions about NVIDIA Warp, a Python framework for GPU-accelerated simulation and graphics. Questions are grouped by topic for easier navigation.
+
+## General
+
+<AccordionGroup>
+  <Accordion title="How does Warp relate to other Python GPU frameworks like Numba, Taichi, CuPy, and PyTorch?">
+    Warp is inspired by many of these projects and is most closely related to Numba and Taichi, both of which expose kernel-level GPU programming to Python.
+
+    **Compared to Numba:** Warp supports a smaller subset of Python but adds first-class auto-differentiation of kernel programs, which is critical for machine learning applications. Unlike Numba and Taichi, Warp uses C++/CUDA as an intermediate representation, which makes it practical to expose low-level routines and integrate existing C++ libraries inside kernels. Warp also includes built-in data structures for geometry processing—meshes, sparse volumes, point clouds, and USD data—that are not available in other runtimes.
+
+    **Compared to PyTorch and JAX:** Warp does not offer a full tensor-based programming model. It is instead designed to work *alongside* these frameworks through data-sharing mechanisms like `__cuda_array_interface__`. For workloads that map cleanly to tensors (e.g., neural-network inference), PyTorch and JAX are the better choice. For problems with sparse data, conditional logic, or heterogeneous workloads—common in simulation and graphics—Warp's per-thread kernel model gives you finer-grained control.
+  </Accordion>
+
+  <Accordion title="Does Warp support all of the Python language?">
+    No. Warp supports a subset of Python that maps well to GPU execution. The goal is to avoid performance cliffs, so constructs that cannot be compiled to efficient GPU code are excluded. Unsupported features inside kernels include:
+
+    - Dynamic types and duck typing
+    - List comprehensions
+    - Exception handling (`try`/`except`/`raise`)
+    - Lambda functions
+    - Garbage-collected data structures (`list`, `dict`, `set`)
+    - Python standard library calls (use Warp built-ins instead)
+
+    See the [Limitations](/reference/limitations) page for the complete list.
+  </Accordion>
+
+  <Accordion title="What are some real-world projects that use Warp?">
+    Warp is used across simulation, robotics, and graphics research:
+
+    - **[MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp)**: A GPU-optimized version of the MuJoCo physics simulator for NVIDIA hardware, maintained by Google DeepMind and NVIDIA.
+    - **[Rewarped](https://github.com/rewarped/rewarped)**: A reinforcement learning platform for parallel differentiable multi-physics simulation.
+    - **[XLB (Accelerated Lattice Boltzmann)](https://github.com/Autodesk/XLB)**: A lattice Boltzmann solver with a Warp backend, maintained by Autodesk.
+    - **[warp-mpm](https://github.com/zeshunzong/warp-mpm)**: An MPM simulator used in differentiable physics research including Neural Stress Fields and PhysGaussian.
+  </Accordion>
+
+  <Accordion title="Should I switch to Warp instead of IsaacGym or PhysX?">
+    Warp is not a replacement for IsaacGym, IsaacSim, or PhysX. While Warp does offer physical simulation capabilities, its focus is on **differentiable** physics for developers who need gradients—not a fully featured physics engine for production simulation.
+
+    Warp is also integrated directly with IsaacGym and works well for auxiliary tasks such as computing rewards and observations for reinforcement learning.
+  </Accordion>
+</AccordionGroup>
+
+## Installation and setup
+
+<AccordionGroup>
+  <Accordion title="What Python version does Warp require?">
+    Warp 1.13 requires **Python 3.10 or newer**. Support for Python 3.9 was deprecated in Warp 1.12 and removed in Warp 1.13.
+
+    Install Warp from PyPI:
+
+    ```bash
+    pip install warp-lang
+    ```
+  </Accordion>
+
+  <Accordion title="Does Warp require a GPU?">
+    No. Warp supports both CUDA (GPU) and CPU execution. All kernels compile for both targets by default. You can specify the device explicitly when launching:
+
+    ```python
+    wp.launch(my_kernel, dim=1024, inputs=[arr], device="cpu")
+    wp.launch(my_kernel, dim=1024, inputs=[arr], device="cuda:0")
+    ```
+
+    GPU support requires an NVIDIA GPU with a CUDA-compatible driver. The CUDA Toolkit is not needed at runtime since Warp embeds NVRTC for just-in-time compilation.
+  </Accordion>
+</AccordionGroup>
+
+## Performance
+
+<AccordionGroup>
+  <Accordion title="When should I call wp.synchronize()?">
+    Almost never. Warp automatically manages synchronization between operations such as kernel launches and device memory copies. Calling `wp.synchronize()` unnecessarily adds overhead.
+
+    Converting a Warp array to NumPy with `.numpy()` performs an implicit synchronization:
+
+    ```python
+    # No manual synchronization needed here
+    wp.launch(kernel_1, dim=1024, inputs=[array_x, array_y], device="cuda")
+    wp.launch(kernel_2, dim=1024, inputs=[array_y, array_z], device="cuda")
+
+    # .numpy() synchronizes implicitly
+    result = array_z.numpy()
+    ```
+
+    The **only** case requiring manual synchronization is when copies to CPU are issued asynchronously and you need to read the data before the copy completes:
+
+    ```python
+    # All three copies happen asynchronously
+    wp.copy(cpu_array_1, gpu_array_1)
+    wp.copy(cpu_array_2, gpu_array_2)
+    wp.copy(cpu_array_3, gpu_array_3)
+
+    # Wait for all copies to finish before accessing CPU arrays
+    wp.synchronize()
+
+    a1 = cpu_array_1.numpy()  # No implicit sync here
+    a2 = cpu_array_2.numpy()
+    a3 = cpu_array_3.numpy()
+    ```
+
+    See the [Concurrency](/advanced/concurrency) documentation for more detail.
+  </Accordion>
+
+  <Accordion title="Why aren't element-wise assignments to Warp arrays supported outside of kernels?">
+    Warp arrays that live on the GPU can only be read or written efficiently inside CUDA kernels. Individual element accesses like `array[i] = 1.0` in Python scope would require synchronous device round-trips for every element, which would be extremely slow.
+
+    Instead, initialize Warp arrays from existing native arrays or launch a kernel to set values:
+
+    ```python
+    # From a NumPy array
+    import numpy as np
+    data = np.ones(8, dtype=np.float32)
+    arr = wp.array(data, dtype=float, device="cuda")
+
+    # Using wp.full for a constant fill
+    arr = wp.full(8, 1.23, dtype=float, device="cuda")
+
+    # Using fill_ on an existing array
+    arr.fill_(1.23)
+
+    # Using fill_ on a slice
+    arr[:4].fill_(1.23)
+    ```
+  </Accordion>
+
+  <Accordion title="How can I reduce kernel compilation times?">
+    Several strategies help:
+
+    - **Disable backward passes** when you don't need autodiff: `wp.config.enable_backward = False` globally, or per-module with `wp.set_module_options({"enable_backward": False})`.
+    - **Disable mathdx LTO** if you don't use `wp.tile_matmul()` on GPU: `wp.config.enable_mathdx_gemm = False`.
+    - **Use the kernel cache**: `wp.config.cache_kernels = True` (default). Set `wp.config.kernel_cache_dir` to a persistent path.
+    - **Enable parallel module loading**: set `wp.config.load_module_max_workers = None` to use multiple CPU threads during compilation.
+    - **Lower the optimization level** for development builds: `wp.config.optimization_level = 0`.
+  </Accordion>
+</AccordionGroup>
+
+## Interoperability
+
+<AccordionGroup>
+  <Accordion title="Does Warp support multi-GPU programming?">
+    Yes. Since version 0.4.0, Warp supports allocating arrays, launching kernels, and copying data across multiple GPUs in a single process. Devices follow PyTorch-style naming: `"cuda:0"`, `"cuda:1"`, `"cpu"`, etc.
+
+    ```python
+    arr_0 = wp.zeros(1024, dtype=float, device="cuda:0")
+    arr_1 = wp.zeros(1024, dtype=float, device="cuda:1")
+
+    wp.launch(my_kernel, dim=1024, inputs=[arr_0], device="cuda:0")
+    wp.copy(arr_1, arr_0)  # cross-device copy
+    ```
+
+    Warp applications can also be distributed across multiple GPUs using [mpi4py](https://github.com/mpi4py/mpi4py). Warp GPU arrays can be passed directly to MPI calls when mpi4py is built against a CUDA-aware MPI installation.
+
+    See the [Devices](/concepts/devices) documentation for full details.
+  </Accordion>
+
+  <Accordion title="Can Warp arrays be shared with PyTorch or JAX without copying?">
+    Yes. Warp arrays expose the `__cuda_array_interface__` (for CUDA tensors) and `__array_interface__` (for CPU arrays), which PyTorch and JAX can read directly without copying data. Similarly, PyTorch tensors and JAX arrays can be wrapped by Warp without a copy:
+
+    ```python
+    import torch
+    import warp as wp
+
+    # Wrap a PyTorch tensor as a Warp array (zero-copy)
+    t = torch.ones(1024, dtype=torch.float32, device="cuda")
+    arr = wp.from_torch(t)
+
+    # Convert a Warp array back to PyTorch (zero-copy)
+    t2 = wp.to_torch(arr)
+    ```
+
+    See the [PyTorch and JAX interoperability](/interop/pytorch-jax) page for more examples.
+  </Accordion>
+
+  <Accordion title="Can Warp be used with NumPy and CuPy?">
+    Yes. Warp arrays implement the standard array protocols so they interoperate naturally:
+
+    ```python
+    import numpy as np
+    import warp as wp
+
+    # NumPy → Warp
+    np_arr = np.zeros(1024, dtype=np.float32)
+    wp_arr = wp.array(np_arr, dtype=float, device="cuda")
+
+    # Warp → NumPy (copies data to host and synchronizes)
+    result = wp_arr.numpy()
+    ```
+
+    See the [NumPy and CuPy interoperability](/interop/numpy-cupy) page for CuPy examples and zero-copy patterns.
+  </Accordion>
+</AccordionGroup>
+
+## Autodiff and gradients
+
+<AccordionGroup>
+  <Accordion title="What happens when you differentiate a non-smooth function like wp.abs(x)?">
+    Non-smooth functions like |x| do not have a single well-defined gradient at points like x = 0. Instead they have a *subgradient*—the convex hull of directional derivatives at that point.
+
+    Warp (like most autodiff frameworks) picks an arbitrary gradient from this set. For `wp.abs()`, it returns `1.0` at the origin. This is acceptable for most gradient-based optimizers, especially those that exploit stochasticity (e.g., Adam), though edge cases exist.
+
+    You can inspect the gradient implementations in [`warp/native/builtin.h`](https://github.com/NVIDIA/warp/blob/main/warp/native/builtin.h).
+  </Accordion>
+
+  <Accordion title="How do I disable gradient computation for a kernel or module?">
+    Use the `enable_backward` setting at the appropriate scope:
+
+    ```python
+    # Global — disable for all kernels
+    wp.config.enable_backward = False
+
+    # Module-level — disable for all kernels in this Python module
+    wp.set_module_options({"enable_backward": False})
+
+    # Kernel-level — disable for one specific kernel
+    @wp.kernel(enable_backward=False)
+    def my_forward_only_kernel(x: wp.array[float], y: wp.array[float]):
+        tid = wp.tid()
+        y[tid] = x[tid] * 2.0
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Debugging
+
+<AccordionGroup>
+  <Accordion title="How do I debug numerical issues like NaN or Inf in my kernels?">
+    Enable floating-point verification to check all kernel inputs and outputs:
+
+    ```python
+    wp.config.verify_fp = True
+    wp.init()
+    ```
+
+    For CUDA runtime errors, enable error checking after every kernel launch:
+
+    ```python
+    wp.config.verify_cuda = True
+    wp.init()
+    ```
+
+    You can also compile in debug mode for more informative stack traces:
+
+    ```python
+    wp.config.mode = "debug"
+    wp.init()
+    ```
+
+    <Warning>
+    All three options have significant performance overhead. Only use them during development, not in production.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="How do I see what kernels are being launched?">
+    Set `wp.config.print_launches = True` to log each kernel launch with its dimensions, arguments, and target device:
+
+    ```python
+    wp.config.print_launches = True
+    wp.launch(my_kernel, dim=1024, inputs=[arr], device="cuda")
+    # Prints launch information to stdout
+    ```
+  </Accordion>
+
+  <Accordion title="How do I get a snapshot of my Warp build and runtime environment?">
+    Call `wp.print_diagnostics()` to display a comprehensive summary including Warp version, CUDA driver and toolkit versions, build flags, and available devices:
+
+    ```python
+    import warp as wp
+    wp.init()
+    wp.print_diagnostics()
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Getting help
+
+<AccordionGroup>
+  <Accordion title="How can I contact the Warp team?">
+    For bug reports, feature requests, and technical questions, use [GitHub Issues](https://github.com/NVIDIA/warp/issues).
+
+    For inquiries not suited for a public issue tracker, email **warp-python@nvidia.com**.
+  </Accordion>
+</AccordionGroup>

@@ -1,0 +1,197 @@
+---
+title: "Warp Changelog and Release History"
+description: "Recent release notes for NVIDIA Warp, including new features, breaking changes, bug fixes, and deprecations for the latest versions."
+---
+
+This page summarizes the most recent Warp releases. For the complete history of every release, see the [full CHANGELOG on GitHub](https://github.com/NVIDIA/warp/blob/main/CHANGELOG.md).
+
+<Info>
+The current development version is **1.13.0.dev0**. The latest stable release is **1.12.1**.
+</Info>
+
+---
+
+## Unreleased (1.13.0)
+
+### Added
+
+- Add double-precision (`wp.float64`) support to `warp.fem`. Precision is selected via the geometry (e.g. `scalar_type=wp.float64` on grid constructors) and propagated automatically to function spaces, quadrature, fields, and integration kernels.
+- **Experimental**: Add cuBQL BVH backend for `wp.Mesh`, selectable via `bvh_constructor="cubql"`. Currently only supports `wp.mesh_query_ray()`; point queries, AABB queries, grouped queries, and winding number queries are not yet supported.
+- Add external texture interoperability for CUDA (e.g. `wp.Texture2D(cuda_array=handle)`) and OpenGL (`wp.GLTextureResource`).
+- Add `copy_from()` and `copy_to()` methods to texture objects for copying between textures, host arrays, and device arrays.
+- Add `warp.config.cpu_compiler_flags` to control CPU kernel compilation targeting. The default (`None`) now detects host CPU features at runtime instead of compiling for a generic target.
+- Add `fill_mode` parameter to Cholesky tile functions for upper Cholesky factorization and solve.
+- Allow `wp.tile_fft()` and `wp.tile_ifft()` to operate on N-D tiles (N ≥ 2).
+- Add `wp.get_suggested_block_size()` to query a suggested CUDA launch configuration based on occupancy.
+- Add `module_options` dict parameter to `@wp.kernel` for inline module-level compilation options on `"unique"` modules.
+
+### Removed
+
+- Remove Python 3.9 support. **Python 3.10 or newer is now required.**
+- Remove integer type support from `wp.isfinite()`, `wp.isnan()`, and `wp.isinf()`.
+
+### Deprecated
+
+- Deprecate `copy_from_array()` and `copy_to_array()` on texture objects. Use `copy_from()` and `copy_to()` instead.
+
+### Changed
+
+- Apply `warp.config.optimization_level` to the full CPU compilation pipeline. Default CPU optimization level remains `-O2`; CUDA kernels default to `-O3`.
+- Reduce CPU kernel compile times for multi-module workloads via precompiled header support.
+- Treat `None` and the explicit default as equivalent for module config options, fixing unnecessary kernel recompilations when toggling between the two.
+- Allow typed composite constructors (e.g. `wp.vec3d()`, `wp.mat22h()`) to accept scalar literals directly, preserving precision without explicit casts.
+- Include the Warp version in kernel cache paths when a custom cache path is set, preventing stale artifacts from a previous version from interfering after an upgrade.
+
+### Fixed
+
+- Fix kernel cache serving stale binaries when compilation settings like `llvm_cuda` or `use_precompiled_headers` are changed between runs.
+- Fix chained `and`/`or` operators in kernels to use short-circuit evaluation, matching Python semantics. Previously all operands were eagerly evaluated, so guards like `if arr and arr[i] == 0` could crash.
+- Fix mutating builtins like `wp.transform_set_translation()` silently operating on a temporary copy instead of modifying the original.
+- Fix `wp.constant(wp.int32(IntEnum_value))` emitting the symbolic enum name instead of the integer value in generated C++/CUDA code on Python 3.10.
+
+---
+
+## [1.12.1] — 2026-04-06
+
+### Removed
+
+- Remove the Kit extensions from this repository.
+
+### Changed
+
+- Pass tile parameters in `@wp.func` functions by reference for both register and shared storage, matching Python's semantics for mutable objects.
+
+### Fixed
+
+- Fix silent precision loss in compile-time constants passed to 64-bit scalar type constructors (`wp.float64()`, `wp.int64()`, `wp.uint64()`).
+- Fix `wp.HashGrid` neighbor queries silently missing results when coordinates are negative.
+- Fix augmented assignments double-evaluating sub-expressions for subscript and attribute targets (e.g., `s.field += expr`, `arr[i] *= expr`), causing side effects to trigger multiple times.
+- Fix `wp.tile_matmul()` and `wp.tile_fft()` ignoring the module-level `enable_backward` flag.
+- Fix `@wp.func` with tile parameters failing to compile when called with shared-memory tiles.
+- Fix kernel dispatch using incorrect `block_dim` when the same kernel is launched on different devices, which could cause out-of-bounds shared memory access and memory corruption in tile kernels.
+- Fix `wp.tile_argmin()`, `wp.tile_argmax()`, and related tile operations crashing in debug mode when `block_dim` exceeds the tile element count.
+- Fix `wp.tile_map()` with `wp.tile_store()` failing for custom vector and matrix types created via `wp.types.vector()` or `wp.types.matrix()`.
+- Fix a potential crash when multiple processes compile CUDA kernels concurrently with a shared kernel cache for Warp builds using CUDA Toolkit 12.8/12.9.
+- Fix `set_module_options()`, `get_module_options()`, and `load_module()` crashing with `AttributeError` when called from code executed via `runpy.run_module()`.
+- Fix `Texture` creation crashing with `AttributeError` when `wp.init()` has not been called.
+- Fix struct field assignment converting Warp scalar types (e.g., `wp.float32`) to plain Python types.
+- Fix `wp.array[dtype]` subscript syntax not being recognized by mypy.
+
+---
+
+## [1.12.0] — 2026-03-06
+
+### Added
+
+- **Experimental**: Add `wp.Texture1D`, `wp.Texture2D`, and `wp.Texture3D` classes for hardware-accelerated texture sampling on CUDA devices, with `wp.texture_sample()` for linear/bilinear/trilinear interpolation in kernels.
+- Add `wp.config.enable_mathdx_gemm` and `"enable_mathdx_gemm"` module option to disable libmathdx (cuBLASDx) for `wp.tile_matmul()`, falling back to an optimized scalar GEMM. Avoids slow LTO compilation during development.
+- Add subscript-style type hints for array and tile types: `wp.array[float]`, `wp.array2d[float]`, `wp.tile[float]`.
+- Add `wp.tile_from_thread()`, which broadcasts a value from a particular thread to all threads in the block.
+- Add support for `tile * tile`, `tile * constant`, and `tile / tile`, `tile / constant` syntax for element-wise and broadcast operations.
+- Add differentiability support for `wp.tile_fft()` and `wp.tile_ifft()`.
+- Add support for `jax.vmap()` with `jax_kernel()` and `jax_callable()` FFI calls.
+- Add `wp.print_diagnostics()` for a comprehensive snapshot of the Warp build and runtime environment.
+- Add `wp.get_cuda_toolkit_version()` and `wp.get_cuda_driver_version()`.
+- Add `wp.config.cuda_arch_suffix` for architecture-specific NVRTC flags.
+- Add `wp.float16` and `wp.float64` support for `wp.HashGrid`.
+- Add quaternion and spatial transformation helpers: `wp.quat_from_euler()`, `wp.quat_to_euler()`, `wp.transform_twist()`, and others.
+- Add `wp.div_approx()` and `wp.inverse_approx()` built-ins for approximate PTX intrinsics on GPU.
+- Add `wp.config.optimization_level` to control kernel compilation optimization level globally or per-module.
+- Add support for parallel module compilation and loading via `max_workers` in `wp.load_module()` and `wp.force_load()`.
+- Add precompiled header support in CUDA compilation (enabled by default).
+
+### Removed
+
+- Remove deprecated support for constructing matrices from vectors via `wp.matrix()`.
+
+### Deprecated
+
+- **Deprecate Python 3.9 support.** A `DeprecationWarning` is now emitted; support removed in Warp 1.13.
+- Deprecate the implicit conversion of scalar values to composite types (vectors, matrices) when launching kernels. Use explicit constructors: `wp.vec3(...)`.
+
+### Changed
+
+- **Breaking**: Return Warp scalar types (`wp.float16`, `wp.float64`, `wp.int8`, etc.) from built-in functions and vector/matrix indexing instead of Python native types for non-native scalar types. Set `wp.config.legacy_scalar_return_types = True` to restore the previous behavior.
+- Default `wp.config.enable_tiles_in_stack_memory` to `True`, using stack memory for tile storage on all CPU architectures.
+- Allow NVRTC compilation without a CUDA driver, enabling ahead-of-time compilation in Docker image builds.
+
+### Fixed
+
+- Fix kernel code generation silently ignoring invalid namespace paths.
+- Fix `wp.tile_assign()` support for assigning register tiles into shared tile views.
+- Fix `module="unique"` kernels incorrectly reusing cached kernels when `wp.static()` expressions are deferred.
+- Fix generic kernels incorrectly reusing a cached module when launched with different function overloads.
+- Fix crashes on Linux caused by C++ standard library symbols leaking from the Warp shared library.
+- Fix `BsrMatrix.notify_nnz_changed` sometimes reading a stale non-zero count.
+
+---
+
+## [1.11.1] — 2026-02-01
+
+### Changed
+
+- Rename all `build_lib.py` CLI flags to kebab-case (e.g., `--cuda_path` → `--cuda-path`).
+- Permit scalar, vector, and matrix arguments in `wp.tile_map()`.
+
+### Fixed
+
+- Fix `wp.tile_matmul()` reading from uninitialized output tile when using `c = wp.tile_matmul(a, b)`.
+- Fix tile × constant multiplication when one operand is a vector or matrix type.
+- Fix CPU kernel assertions in debug mode not aborting the program.
+- Fix `wp.static()` incorrectly capturing global Python variables instead of loop variables when used inside for-loops.
+- Fix excessive memory usage in CUDA graphs with multiple allocations/deallocations.
+- Fix a segfault in conditional expressions (ternary `if`/`else`) when one branch accesses an array element and the other branch is taken.
+- Fix `wp.autograd.gradcheck()` and `wp.autograd.gradcheck_tape()` support for kernels with non-float32 arrays.
+- Fix `@wp.func` decorated functions showing generic `_Wrapped` types in Pyright/Pylance instead of their actual signatures.
+
+---
+
+## [1.11.0] — 2026-01-02
+
+### Added
+
+- Add `wp.grad()` to get a Warp function's gradient inside functions, kernels, and custom gradient definitions.
+- Add group-aware construction and queries for `wp.Bvh` and `wp.Mesh`, including `groups` constructor argument and helper functions `wp.bvh_get_group_root()` and `wp.mesh_get_group_root()`.
+- Add tiled query functions for cooperative thread-block parallel queries: `wp.bvh_query_aabb_tiled()`, `wp.bvh_query_ray_tiled()`, `wp.mesh_query_aabb_tiled()`, and more.
+- Add `wp.mesh_query_ray_anyhit()` for ray any-hit queries with group-aware support.
+- Add `wp.mesh_query_ray_count_intersections()` to count all intersections along a ray.
+- Add `alpha` and `beta` scaling parameters to `wp.tile_matmul()`: `C = alpha * A * B + beta * C`.
+- Add in-place tile linear algebra functions: `wp.tile_cholesky_inplace()`, `wp.tile_cholesky_solve_inplace()`, and others.
+- Add `wp.tile_scan_max_inclusive()` and `wp.tile_scan_min_inclusive()` for cumulative max/min across tiles.
+- Add `wp.tile_randi()` and `wp.tile_randf()` for generating tiles of random numbers.
+- Add `launch_bounds` parameter to `@wp.kernel` for CUDA `__launch_bounds__` control.
+- Add `wp.config.optimization_level` for tuning compile-time vs. runtime performance trade-offs.
+- Add support for parallel module compilation via `max_workers` in `wp.load_module()` and `wp.force_load()`.
+- Add precompiled header support for CUDA compilation to reduce overhead.
+
+### Removed
+
+- **Remove `warp.sim` module.** This module has been superseded by the [Newton library](https://newton-physics.github.io/newton/migration.html). See the [migration guide](https://newton-physics.github.io/newton/migration.html) for porting instructions.
+- Remove support for Intel-based macOS (x86_64). Apple Silicon (ARM64) continues to be supported.
+- Remove `wp.select()` (deprecated since 1.7). Use `wp.where(cond, value_if_true, value_if_false)`.
+
+### Fixed
+
+- Fix segmentation faults on AArch64 CPUs when using tiles. The fix uses stack memory controlled by `wp.config.enable_tiles_in_stack_memory`.
+- Fix arithmetic operators with scalars and arrays at the Python scope (e.g., `scalar * array` now works correctly).
+- Fix `wp.atomic_add()` failing to accumulate `wp.int64` values.
+- Fix race conditions in CUDA graph destruction callbacks.
+
+---
+
+<CardGroup cols={2}>
+  <Card
+    title="Full changelog on GitHub"
+    icon="github"
+    href="https://github.com/NVIDIA/warp/blob/main/CHANGELOG.md"
+  >
+    View the complete release history for all versions back to 0.1.0.
+  </Card>
+  <Card
+    title="GitHub releases"
+    icon="tag"
+    href="https://github.com/NVIDIA/warp/releases"
+  >
+    Download release archives and read release notes on GitHub.
+  </Card>
+</CardGroup>

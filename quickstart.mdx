@@ -1,80 +1,118 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Quickstart: Write Your First Warp Kernel"
+description: "Learn to install NVIDIA Warp, write your first @wp.kernel, launch it on the GPU, and run a complete one-million-particle physics simulation in minutes."
 ---
 
-## Get started in three steps
+Warp makes it possible to write GPU-accelerated code in plain Python. This guide walks you through installing Warp, writing your first kernel, and running a complete physics simulation — all in a few minutes.
 
-Get your documentation site running locally and make your first customization.
+## Install Warp
 
-### Step 1: Set up your local environment
+```bash
+pip install warp-lang
+```
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+Warp requires Python 3.10 or newer. For GPU support you need an NVIDIA GPU with CUDA capability (GeForce GTX 9xx or newer).
 
-### Step 2: Deploy your changes
+## Your first kernel
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+A Warp kernel is a regular Python function decorated with `@wp.kernel`. Warp JIT-compiles it to efficient GPU code the first time it runs.
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+```python quickstart.py
+import warp as wp
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+@wp.kernel
+def scale(x: wp.array(dtype=float), s: float):
+    i = wp.tid()          # thread index — one thread per array element
+    x[i] = x[i] * s
+```
 
-### Step 3: Go live
+Key points:
+- `wp.tid()` returns the current thread index (like a loop variable, but parallel)
+- Kernel arguments must be typed — Warp uses these annotations to generate GPU code
+- Kernels have no return value; results are written back through array arguments
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+## Launch the kernel
 
-## Next steps
+```python
+import warp as wp
 
-Now that you have your docs running, explore these key features:
+@wp.kernel
+def scale(x: wp.array(dtype=float), s: float):
+    i = wp.tid()
+    x[i] = x[i] * s
 
-<CardGroup cols={2}>
+# Create an array on the GPU
+arr = wp.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=float, device="cuda")
 
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
+# Launch: one thread per element
+wp.launch(scale, dim=len(arr), inputs=[arr, 2.0])
 
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
-</CardGroup>
+# Transfer back to CPU and print
+print(arr.numpy())  # [2. 4. 6. 8. 10.]
+```
 
 <Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
+On first run, Warp prints startup diagnostics showing detected devices and CUDA toolkit version. Subsequent runs skip this and use the kernel cache.
 </Note>
+
+## Complete example: 1M particle gravity simulation
+
+This example from the Warp README simulates one million particles under gravitational attraction in 20 lines:
+
+```python gravity.py
+import warp as wp
+import numpy as np
+
+num_particles = 1_000_000
+dt = 0.01
+
+@wp.kernel
+def gravity_step(pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3)):
+    i = wp.tid()
+    position = pos[i]
+    dist_sq = wp.length_sq(position) + 0.01  # softened distance
+    acc = -1000.0 / dist_sq * wp.normalize(position)  # pull toward origin
+    vel[i] = vel[i] + acc * dt
+    pos[i] = pos[i] + vel[i] * dt
+
+rng = np.random.default_rng(42)
+positions = wp.array(rng.normal(size=(num_particles, 3)), dtype=wp.vec3)
+velocities = wp.array(rng.normal(size=(num_particles, 3)), dtype=wp.vec3)
+
+for _ in range(100):
+    wp.launch(gravity_step, dim=num_particles, inputs=[positions, velocities])
+
+print(positions.numpy())
+```
+
+<Steps>
+  <Step title="Define data">
+    Arrays are created with `wp.array()`, which accepts NumPy arrays and copies them to the target device (CPU or CUDA). The `dtype=wp.vec3` means each element is a 3D float vector.
+  </Step>
+  <Step title="Write the kernel">
+    `@wp.kernel` marks the function for JIT compilation. Inside the kernel, you use Warp's built-in math functions (`wp.length_sq`, `wp.normalize`) which map to optimized GPU intrinsics.
+  </Step>
+  <Step title="Launch">
+    `wp.launch(kernel, dim=N, inputs=[...])` spawns N GPU threads. Each thread handles one particle — no explicit loop needed.
+  </Step>
+  <Step title="Read results">
+    `.numpy()` copies the GPU array back to CPU memory as a NumPy array. This implicitly synchronizes the GPU.
+  </Step>
+</Steps>
+
+## What to explore next
+
+<CardGroup cols={2}>
+  <Card title="Kernels and Functions" icon="microchip" href="/concepts/kernels-and-functions">
+    Deep dive into @wp.kernel, @wp.func, structs, and the JIT compilation model.
+  </Card>
+  <Card title="Arrays and Types" icon="cube" href="/concepts/arrays-and-types">
+    Learn about Warp's type system: vectors, matrices, quaternions, and more.
+  </Card>
+  <Card title="Automatic Differentiation" icon="chart-line" href="/concepts/differentiability">
+    Use wp.Tape to compute gradients through your simulations for ML training.
+  </Card>
+  <Card title="PyTorch Integration" icon="shuffle" href="/interop/pytorch-jax">
+    Connect Warp kernels to PyTorch autograd for end-to-end differentiable pipelines.
+  </Card>
+</CardGroup>

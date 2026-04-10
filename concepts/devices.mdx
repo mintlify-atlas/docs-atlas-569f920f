@@ -1,0 +1,333 @@
+---
+title: "Device Management: CPU and GPU in Warp"
+description: "How NVIDIA Warp identifies and manages CPU and CUDA devices, controls the default device, works with CUDA streams, and coordinates multi-GPU workloads."
+keywords: ["warp", "device", "cuda", "gpu", "cpu", "multi-gpu", "stream", "synchronize", "ScopedDevice", "wp.init"]
+---
+
+NVIDIA Warp assigns a unique string alias to every compute device in your system. This page explains how device strings work, how to query and switch between devices, how to use CUDA streams for concurrency, and how to orchestrate multi-GPU workloads.
+
+## Device strings
+
+Warp uses two families of device aliases:
+
+- `"cpu"` — the host CPU (a single logical device)
+- `"cuda:0"`, `"cuda:1"`, … — each CUDA-capable GPU, identified by its CUDA ordinal
+
+```python Explicit device targeting
+import warp as wp
+
+n = 1024
+
+a = wp.zeros(n, device="cpu")
+wp.launch(kernel, dim=n, inputs=[a], device="cpu")
+
+b = wp.zeros(n, device="cuda:0")
+wp.launch(kernel, dim=n, inputs=[b], device="cuda:0")
+
+c = wp.zeros(n, device="cuda:1")
+wp.launch(kernel, dim=n, inputs=[c], device="cuda:1")
+```
+
+<Note>
+A Warp CUDA device (`"cuda:i"`) corresponds to the **primary CUDA context** of device `i`. This aligns with the CUDA Runtime API and makes it straightforward to share memory with PyTorch, CuPy, and other frameworks that use the same convention.
+</Note>
+
+---
+
+## Initialization with `wp.init()`
+
+Warp initializes itself automatically on the first API call. You can also initialize explicitly:
+
+```python Explicit initialization
+import warp as wp
+
+wp.init()
+```
+
+On startup, Warp prints a summary of available devices, driver versions, and the kernel cache location:
+
+```text Startup output
+Warp 1.2.0 initialized:
+CUDA Toolkit 12.5, Driver 12.5
+Devices:
+    "cpu"      : "x86_64"
+    "cuda:0"   : "NVIDIA GeForce RTX 3090" (24 GiB, sm_86, mempool enabled)
+    "cuda:1"   : "NVIDIA GeForce RTX 3090" (24 GiB, sm_86, mempool enabled)
+CUDA peer access:
+    Supported fully (all-directional)
+Kernel cache:
+    /home/nvidia/.cache/warp/1.2.0
+```
+
+---
+
+## Querying available devices
+
+```python Device query functions
+# all available devices (CPU + CUDA)
+all_devices = wp.get_devices()
+
+# only CUDA devices
+cuda_devices = wp.get_cuda_devices()
+
+# number of CUDA devices
+count = wp.get_cuda_device_count()
+
+# check availability
+if wp.is_cuda_available():
+    print("CUDA is available")
+
+if wp.is_device_available(wp.get_device("cuda:0")):
+    print("cuda:0 is ready")
+
+# get a Device object for a specific alias
+dev = wp.get_device("cuda:0")
+```
+
+---
+
+## Default device
+
+When you omit the `device` argument from a Warp call, it uses the **default device**. At startup, the default device is `"cuda:0"` if CUDA is available, otherwise `"cpu"`.
+
+### Changing the default device
+
+`wp.set_device()` changes the default device for all subsequent calls:
+
+```python set_device example
+wp.set_device("cpu")
+a = wp.zeros(n)                    # allocated on "cpu"
+wp.launch(kernel, dim=n, inputs=[a])
+
+wp.set_device("cuda:0")
+b = wp.zeros(n)                    # allocated on "cuda:0"
+wp.launch(kernel, dim=n, inputs=[b])
+```
+
+<Note>
+For CUDA devices, `wp.set_device()` also makes that device's CUDA context current, which minimizes context switches in blocks of code targeting a single device.
+</Note>
+
+You can still override the device for individual calls even after calling `wp.set_device()`:
+
+```python Mixing default and explicit devices
+wp.set_device("cuda:0")
+
+a = wp.zeros(n)                    # default: cuda:0
+b = wp.empty(n, device="cpu")      # explicit: cpu
+c = wp.empty(n, device="cuda:1")   # explicit: cuda:1
+
+wp.launch(kernel, dim=n, inputs=[a])   # default: cuda:0
+wp.copy(b, a)
+wp.copy(c, a)
+```
+
+---
+
+## Scoped device management
+
+`wp.ScopedDevice` is a context manager that temporarily changes the default device and restores the previous one on exit. Scoped devices can be nested arbitrarily:
+
+```python Nested ScopedDevice
+with wp.ScopedDevice("cpu"):
+    a = wp.zeros(n)
+    wp.launch(kernel, dim=n, inputs=[a])
+
+with wp.ScopedDevice("cuda:0"):
+    b = wp.zeros(n)
+
+    with wp.ScopedDevice("cuda:1"):
+        c = wp.zeros(n)
+        wp.launch(kernel, dim=n, inputs=[c])
+
+    # back to cuda:0
+    wp.launch(kernel, dim=n, inputs=[b])
+```
+
+---
+
+## Multi-GPU workflows
+
+`wp.ScopedDevice` combined with `wp.get_cuda_devices()` provides a clean pattern for distributing work across all available GPUs:
+
+```python Multi-GPU example
+import warp as wp
+
+@wp.kernel
+def inc(a: wp.array[float]):
+    tid = wp.tid()
+    a[tid] = a[tid] + 1.0
+
+devices = wp.get_cuda_devices()
+arrs = []
+
+for device in devices:
+    with wp.ScopedDevice(device):
+        a = wp.zeros(250 * 1024 * 1024, dtype=float)
+        arrs.append(a)
+
+        for _ in range(1000):
+            wp.launch(inc, dim=a.size, inputs=[a])
+
+# wait for all devices to finish
+wp.synchronize()
+
+for i, arr in enumerate(arrs):
+    print(f"{arr.device} -> {arr.numpy()[:4]}")
+```
+
+---
+
+## Synchronization
+
+CUDA kernel launches and memory operations execute **asynchronously** relative to the host. Warp provides several synchronization primitives:
+
+<Tabs>
+  <Tab title="All devices">
+    ```python
+    # block until all devices have completed all outstanding work
+    wp.synchronize()
+    ```
+  </Tab>
+  <Tab title="Single device">
+    ```python
+    # block until cuda:1 has completed all outstanding work
+    # more efficient than wp.synchronize() on multi-GPU systems
+    wp.synchronize_device("cuda:1")
+    ```
+  </Tab>
+  <Tab title="Stream">
+    ```python
+    stream = wp.get_stream("cuda:0")
+    wp.synchronize_stream(stream)
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+`wp.synchronize_device()` is preferred over `wp.synchronize()` in multi-GPU code because it only blocks the calling thread for one device, allowing other devices to continue running.
+</Note>
+
+---
+
+## CUDA streams
+
+Warp operations on a device run on a **CUDA stream** — a sequence of commands that execute in order. Streams from different sequences can overlap, enabling concurrent compute and memory operations.
+
+### Getting and setting streams
+
+```python Stream management
+# get the current stream for a device
+stream = wp.get_stream("cuda:0")
+
+# create a new stream
+new_stream = wp.Stream(device="cuda:0")
+
+# make it the active stream for the device
+wp.set_stream(new_stream, device="cuda:0")
+```
+
+### Using `wp.ScopedStream`
+
+`wp.ScopedStream` temporarily switches the active stream on a device and restores the previous one on exit:
+
+```python ScopedStream example
+stream_a = wp.Stream(device="cuda:0")
+stream_b = wp.Stream(device="cuda:0")
+
+with wp.ScopedStream(stream_a):
+    wp.launch(kernel, dim=n, inputs=[a])   # runs on stream_a
+
+with wp.ScopedStream(stream_b):
+    wp.launch(kernel, dim=n, inputs=[b])   # runs on stream_b concurrently
+```
+
+---
+
+## The `"cuda"` alias
+
+The alias `"cuda"` (without an ordinal) targets whichever CUDA context is currently active. This is useful when external code manages the CUDA context:
+
+```python cuda alias with PyTorch
+import torch
+import warp as wp
+
+def run_warp(a: wp.array):
+    wp.launch(kernel, dim=a.size, inputs=[a], device="cuda")
+
+torch.cuda.set_device(0)
+run_warp(wp.from_torch(torch.arange(n, device="cuda")))
+
+torch.cuda.set_device(1)
+run_warp(wp.from_torch(torch.arange(n, device="cuda")))
+```
+
+<Warning>
+The `"cuda"` alias can produce unexpected behavior if another part of your code changes the CUDA context unpredictably. Prefer explicit device strings like `"cuda:0"` in production code.
+</Warning>
+
+---
+
+## Custom CUDA contexts
+
+Applications using the CUDA Driver API can create custom CUDA contexts. Warp can work with these by registering them under a user-defined alias:
+
+```python Registering a custom context
+import ctypes
+import warp as wp
+
+# register a custom context using its pointer
+wp.map_cuda_device("my_ctx", ctypes.c_void_p(context_ptr))
+
+# or, if the context is already current:
+wp.map_cuda_device("my_ctx")
+
+# use the alias just like any other device
+with wp.ScopedDevice("my_ctx"):
+    a = wp.zeros(n)
+    wp.launch(kernel, dim=n, inputs=[a])
+```
+
+---
+
+## CUDA peer access
+
+On multi-GPU systems, peer access allows one GPU to directly read memory belonging to another without a CPU staging buffer. During initialization, Warp reports the peer-access status:
+
+```text Peer access in startup output
+CUDA peer access:
+    Supported fully (all-directional)
+```
+
+Enable peer access in code:
+
+```python Enabling peer access
+if wp.is_peer_access_supported("cuda:0", "cuda:1"):
+    wp.set_peer_access_enabled("cuda:0", "cuda:1", True)
+```
+
+Peer access is directional — enabling access from `cuda:1` to `cuda:0` does not automatically grant access in the reverse direction.
+
+For temporary access within a scope:
+
+```python Scoped peer access
+with wp.ScopedPeerAccess("cuda:0", "cuda:1", True):
+    wp.copy(dst_on_cuda1, src_on_cuda0)
+```
+
+<Warning>
+Enabling peer access can reduce allocation and deallocation performance. Only enable it when you actively need direct cross-GPU memory transfers.
+</Warning>
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Kernels and functions" icon="microchip" href="/concepts/kernels-and-functions">
+    Learn how Warp compiles Python functions into GPU kernels.
+  </Card>
+  <Card title="Automatic differentiation" icon="arrows-split-up-and-left" href="/concepts/differentiability">
+    Record gradient-enabled computation on a Tape for machine learning workflows.
+  </Card>
+</CardGroup>

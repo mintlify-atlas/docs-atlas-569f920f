@@ -1,0 +1,340 @@
+---
+title: "Kernels and Functions in Warp"
+description: "Learn how Warp compiles Python functions into GPU kernels using @wp.kernel and @wp.func, covering thread indexing, structs, overloads, and native code."
+keywords: ["warp", "kernel", "gpu", "cuda", "decorator", "jit", "compilation", "wp.kernel", "wp.func", "wp.struct"]
+---
+
+NVIDIA Warp transforms Python functions into high-performance GPU (and CPU) kernels through a just-in-time compilation model. This page explains the two primary decorators — `@wp.kernel` and `@wp.func` — how threads are indexed, how to define custom data structures, and how to embed native CUDA or C++ code.
+
+## The `@wp.kernel` decorator
+
+A Warp kernel is a Python function annotated with `@wp.kernel`. When the kernel is first launched, Warp compiles the function body to native C++/CUDA code and caches the result. Subsequent launches load from that cache, so startup overhead is only paid once.
+
+```python Simple kernel
+import warp as wp
+
+@wp.kernel
+def simple_kernel(
+    a: wp.array[wp.vec3],
+    b: wp.array[wp.vec3],
+    c: wp.array[float],
+):
+    # get the thread index
+    tid = wp.tid()
+
+    # load two vec3s
+    x = a[tid]
+    y = b[tid]
+
+    # compute dot product and write result
+    c[tid] = wp.dot(x, y)
+```
+
+Kernels are launched with `wp.launch()`, which specifies the number of parallel threads:
+
+```python Launching a kernel
+wp.launch(
+    kernel=simple_kernel,
+    dim=1024,           # total number of threads
+    inputs=[a, b, c],
+    device="cuda:0",
+)
+```
+
+<Note>
+Kernels cannot return values. All outputs must be written to arrays passed as arguments. This mirrors the CUDA programming model where each thread writes its result into pre-allocated memory.
+</Note>
+
+### Compilation model
+
+Warp uses a **Python → C++/CUDA** compilation pipeline:
+
+1. On the first launch for a module, Warp generates C++/CUDA source from every `@wp.kernel` definition in that module.
+2. The generated source is compiled to a shared library and PTX.
+3. The compiled artifacts are cached in `~/.cache/warp/<version>/`.
+
+```text First-run vs cached output
+# First run (compiled):
+Module __main__ 0b0ecab load on device 'cuda:0' took 4136.19 ms  (compiled)
+
+# Second run (from cache):
+Module __main__ 0b0ecab load on device 'cuda:0' took 30.98 ms  (cached)
+```
+
+### Strong typing
+
+Unlike standard Python, all kernel arguments must be typed. Warp infers types inside the kernel body from those annotations. Untyped tuple literals and Python lists are not valid inside kernels:
+
+```python Type requirements
+@wp.kernel
+def typed_kernel(a: wp.array[wp.vec3], scale: float):
+    tid = wp.tid()
+
+    # valid: explicit vector construction
+    v = wp.vec3(1.0, 0.0, 0.0)
+
+    # invalid inside a kernel:
+    # v = (1.0, 0.0, 0.0)
+    # items = [1.0, 2.0, 3.0]
+```
+
+You can use `typing.Any` for generic kernels whose type is resolved at launch time. See the [generics guide](/advanced/generics) for details.
+
+## Thread indexing with `wp.tid()`
+
+Every thread in a kernel has a unique index, retrieved with `wp.tid()`. Warp supports 1D through 4D thread grids; the number of return values from `wp.tid()` matches the launch dimensionality.
+
+<Tabs>
+  <Tab title="1D">
+    ```python
+    @wp.kernel
+    def kernel_1d(data: wp.array[float]):
+        i = wp.tid()
+        data[i] = float(i)
+    ```
+
+    ```python
+    wp.launch(kernel_1d, dim=1024, inputs=[data])
+    ```
+  </Tab>
+  <Tab title="2D">
+    ```python
+    @wp.kernel
+    def compute_image(pixels: wp.array2d[wp.vec3]):
+        i, j = wp.tid()
+        pixels[i, j] = wp.vec3(float(i) / 1024.0, float(j) / 1024.0, 0.0)
+    ```
+
+    ```python
+    wp.launch(compute_image, dim=(1024, 1024), inputs=[pixels])
+    ```
+  </Tab>
+  <Tab title="3D">
+    ```python
+    @wp.kernel
+    def make_field(field: wp.array3d[float], center: wp.vec3, radius: float):
+        i, j, k = wp.tid()
+        p = wp.vec3(float(i), float(j), float(k))
+        field[i, j, k] = wp.length(p - center) - radius
+    ```
+
+    ```python
+    wp.launch(make_field, dim=(64, 64, 64), inputs=[field, center, radius])
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+`wp.tid()` can only be called directly inside a `@wp.kernel`. If you need the thread index inside a `@wp.func`, pass it explicitly as an argument.
+</Warning>
+
+## The `@wp.func` decorator
+
+Device functions are helper functions callable from kernels (and from other device functions). They are decorated with `@wp.func` and compiled alongside the kernel that calls them.
+
+```python Basic device function
+@wp.func
+def square(x: float):
+    return x * x
+
+@wp.kernel
+def apply_square(a: wp.array[float], b: wp.array[float]):
+    tid = wp.tid()
+    b[tid] = square(a[tid])
+```
+
+Return type annotations are **optional** for `@wp.func` — Warp infers them from the function body.
+
+### Multi-valued returns
+
+Device functions can return multiple values using a tuple-like syntax:
+
+```python Multiple return values
+@wp.func
+def decompose(a: wp.float32, b: wp.float32):
+    return a + b, a - b, a * b, a / b
+
+@wp.kernel
+def use_decompose(x: wp.array[float], y: wp.array[float]):
+    tid = wp.tid()
+    add, sub, mul, div = decompose(x[tid], y[tid])
+```
+
+### Arrays and structs as arguments
+
+Device functions accept arrays and struct arguments, allowing shared helper logic:
+
+```python Array argument
+@wp.func
+def lookup(table: wp.array[wp.uint32], index: int):
+    return table[index]
+```
+
+### Calling `@wp.func` from Python
+
+`@wp.func` functions can also be called directly from Python as an experimental feature. When called from Python, the function executes via the standard Python interpreter — not through Warp's compiler — so any Warp tile API or kernel-scope-only operations are unavailable in that context.
+
+## Function overloading with `@wp.func`
+
+You can define multiple signatures for the same function name. Warp resolves the correct overload at compile time based on argument types:
+
+```python Overloaded functions
+@wp.func
+def custom(x: int):
+    return x + 1
+
+@wp.func
+def custom(x: float):
+    return x + 1.0
+
+@wp.func
+def custom(x: wp.vec3):
+    return x + wp.vec3(1.0, 0.0, 0.0)
+```
+
+## Custom data structures with `@wp.struct`
+
+Complex kernel arguments can be grouped into structs using `@wp.struct`. All fields must carry type annotations:
+
+```python Defining and using a struct
+@wp.struct
+class Particle:
+    pos: wp.vec3
+    vel: wp.vec3
+    mass: float
+    active: int
+
+@wp.kernel
+def integrate(particles: wp.array[Particle], dt: float):
+    tid = wp.tid()
+    p = particles[tid]
+
+    if p.active:
+        p.pos = p.pos + p.vel * dt
+        particles[tid] = p
+```
+
+Structs can also be used as the `dtype` of `wp.array`:
+
+```python Struct arrays
+particles = wp.zeros(n, dtype=Particle, device="cuda:0")
+```
+
+## A complete example: simulation step
+
+The following example combines kernels, device functions, and structs into a minimal integration step:
+
+```python Complete simulation step example
+import warp as wp
+
+@wp.struct
+class State:
+    pos: wp.vec3
+    vel: wp.vec3
+
+@wp.func
+def apply_gravity(vel: wp.vec3, dt: float):
+    g = wp.vec3(0.0, -9.81, 0.0)
+    return vel + g * dt
+
+@wp.kernel
+def step(states: wp.array[State], dt: float):
+    tid = wp.tid()
+    s = states[tid]
+
+    # update velocity with gravity
+    s.vel = apply_gravity(s.vel, dt)
+
+    # update position
+    s.pos = s.pos + s.vel * dt
+
+    states[tid] = s
+
+# allocate and launch
+n = 4096
+states = wp.zeros(n, dtype=State, device="cuda:0")
+wp.launch(step, dim=n, inputs=[states, 0.01], device="cuda:0")
+```
+
+## Embedding native CUDA/C++ with `@wp.func_native`
+
+When you need CUDA features not exposed by Warp (such as shared memory or warp-level primitives), you can insert native code snippets using `@wp.func_native`. The snippet is provided as a string and compiled after Warp's code generation:
+
+```python Native CUDA reduction using shared memory
+snippet = """
+    __shared__ int sum[128];
+
+    sum[tid] = arr[tid];
+    __syncthreads();
+
+    for (int stride = 64; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sum[tid] += sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        out[0] = sum[0];
+    }
+    """
+
+@wp.func_native(snippet)
+def reduce(arr: wp.array[int], out: wp.array[int], tid: int): ...
+
+@wp.kernel
+def reduce_kernel(arr: wp.array[int], out: wp.array[int]):
+    tid = wp.tid()
+    reduce(arr, out, tid)
+
+N = 128
+x = wp.array(range(N), dtype=int, device="cuda:0")
+out = wp.zeros(1, dtype=int, device="cuda:0")
+wp.launch(reduce_kernel, dim=N, inputs=[x, out], device="cuda:0")
+```
+
+To make a native function differentiable, supply an adjoint snippet as the second argument:
+
+```python Differentiable native function (SAXPY)
+snippet = "out[tid] = a * x[tid] + y[tid];"
+adj_snippet = """
+adj_a += x[tid] * adj_out[tid];
+adj_x[tid] += a * adj_out[tid];
+adj_y[tid] += adj_out[tid];
+"""
+
+@wp.func_native(snippet, adj_snippet)
+def saxpy(
+    a: float,
+    x: wp.array[float],
+    y: wp.array[float],
+    out: wp.array[float],
+    tid: int,
+): ...
+```
+
+<Note>
+The thread index must be computed inside a `@wp.kernel` and passed into the native function — the snippet itself cannot call `threadIdx` directly. The function body should be stubbed with `...`; the snippet replaces it during compilation.
+</Note>
+
+## Disabling backward pass compilation
+
+By default, Warp generates both a forward and backward (adjoint) version of every kernel. If you don't need gradients, you can disable this to reduce compile time and memory:
+
+```python Disabling backward pass
+@wp.kernel(enable_backward=False)
+def forward_only(x: wp.array[float]):
+    tid = wp.tid()
+    x[tid] = x[tid] * 2.0
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Arrays and types" icon="cube" href="/concepts/arrays-and-types">
+    Learn about Warp's array model, scalar types, vectors, matrices, and spatial structures.
+  </Card>
+  <Card title="Automatic differentiation" icon="arrows-split-up-and-left" href="/concepts/differentiability">
+    Record kernel launches on a tape and compute gradients for machine learning workflows.
+  </Card>
+</CardGroup>

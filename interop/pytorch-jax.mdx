@@ -1,0 +1,784 @@
+---
+title: "PyTorch and JAX Interoperability in Warp"
+description: "Connect NVIDIA Warp kernels to PyTorch and JAX with zero-copy tensor sharing, autograd integration, and custom JAX primitives via jax_experimental."
+keywords: ["warp pytorch", "warp jax", "from_torch", "to_torch", "from_jax", "to_jax", "jax_kernel", "autograd", "interoperability"]
+---
+
+NVIDIA Warp provides first-class interoperability with PyTorch and JAX, letting you pass tensors and arrays between frameworks without copying GPU memory. This page covers the `warp.torch` and `warp.jax` modules, zero-copy data sharing, gradient flow between Warp's tape and framework autograds, custom PyTorch autograd functions, JAX custom calls via `warp.jax_experimental`, and Paddle interoperability.
+
+## PyTorch
+
+### Converting between Warp arrays and PyTorch tensors
+
+Use `wp.from_torch()` and `wp.to_torch()` to convert between Warp arrays and PyTorch tensors. Neither function copies the underlying data — both frameworks share the same memory allocation.
+
+```python
+import warp as wp
+import torch
+
+w = wp.array([1.0, 2.0, 3.0], dtype=float, device="cpu")
+
+# Warp array → PyTorch tensor (zero-copy)
+t = wp.to_torch(w)
+
+# PyTorch tensor → Warp array (zero-copy)
+w = wp.from_torch(t)
+```
+
+Gradient arrays are also shared. When the source tensor has `requires_grad=True`, `wp.from_torch()` wraps or allocates the gradient buffer so that both frameworks see the same gradient memory.
+
+### Passing PyTorch tensors directly to kernels
+
+PyTorch tensors implement `__cuda_array_interface__` (CUDA) and `__array_interface__` (CPU), so you can pass them directly to `wp.launch()` without any explicit conversion:
+
+```python
+import warp as wp
+import torch
+
+@wp.kernel
+def saxpy(x: wp.array(dtype=float), y: wp.array(dtype=float), a: float):
+    i = wp.tid()
+    y[i] = a * x[i] + y[i]
+
+n = 1024
+device = "cuda:0"
+
+x = torch.arange(n, dtype=torch.float32, device=device)
+y = torch.ones(n, dtype=torch.float32, device=device)
+
+wp.launch(saxpy, dim=n, inputs=[x, y, 1.0], device=device)
+```
+
+<Note>
+Direct tensor passing does not propagate gradients. Use `wp.from_torch()` for workflows that require differentiation.
+</Note>
+
+### Stream interoperability
+
+Warp and PyTorch can share CUDA streams to avoid implicit synchronization:
+
+```python
+import torch
+import warp as wp
+
+# PyTorch stream → Warp stream
+torch_stream = torch.cuda.Stream(device="cuda:0")
+warp_stream = wp.stream_from_torch(torch_stream)
+
+# Warp stream → PyTorch stream
+torch_stream = wp.stream_to_torch("cuda:0")
+```
+
+### CUDA graph capture with PyTorch and Warp
+
+Both frameworks must run on the same non-default CUDA stream for graph capture to work.
+
+<Tabs>
+  <Tab title="Using a PyTorch stream">
+    ```python
+    import torch
+    import warp as wp
+
+    @wp.kernel
+    def scale(a: wp.array(dtype=float), s: float):
+        tid = wp.tid()
+        a[tid] = a[tid] * s
+
+    n = 1024 * 1024
+    torch_device = wp.device_to_torch("cuda:0")
+
+    # Create a non-default PyTorch stream and share it with Warp
+    torch_stream = torch.cuda.Stream(device=torch_device)
+    warp_stream = wp.stream_from_torch(torch_stream)
+
+    a = wp.ones(n, dtype=float, device="cuda:0")
+
+    with wp.ScopedStream(warp_stream):
+        with wp.ScopedCapture() as capture:
+            wp.launch(scale, dim=n, inputs=[a, 2.0])
+
+    wp.capture_launch(capture.graph, stream=warp_stream)
+    ```
+  </Tab>
+  <Tab title="Using a Warp stream">
+    ```python
+    import torch
+    import warp as wp
+
+    @wp.kernel
+    def scale(a: wp.array(dtype=float), s: float):
+        tid = wp.tid()
+        a[tid] = a[tid] * s
+
+    n = 1024 * 1024
+    a = wp.ones(n, dtype=float, device="cuda:0")
+
+    # Make PyTorch use the Warp stream
+    torch_stream = wp.stream_to_torch("cuda:0")
+
+    with wp.ScopedDevice("cuda:0"), torch.cuda.stream(torch_stream):
+        with wp.ScopedCapture() as capture:
+            wp.launch(scale, dim=n, inputs=[a, 2.0])
+
+    wp.capture_launch(capture.graph)
+    ```
+  </Tab>
+</Tabs>
+
+### Gradient flow with PyTorch Adam optimizer
+
+Warp's `Tape` integrates with PyTorch autograd. You can use either `wp.from_torch()` (keep tensors in PyTorch) or `wp.to_torch()` (keep arrays in Warp), depending on where you want to own the data.
+
+<Tabs>
+  <Tab title="Using wp.from_torch()">
+    ```python
+    import warp as wp
+    import torch
+
+    @wp.kernel()
+    def loss(xs: wp.array2d(dtype=float), l: wp.array(dtype=float)):
+        tid = wp.tid()
+        wp.atomic_add(l, 0, xs[tid, 0] ** 2.0 + xs[tid, 1] ** 2.0)
+
+    # Create tensors in PyTorch; Warp wraps them without copying
+    xs = torch.randn(100, 2, requires_grad=True)
+    l = torch.zeros(1, requires_grad=True)
+    opt = torch.optim.Adam([xs], lr=0.1)
+
+    wp_xs = wp.from_torch(xs)
+    wp_l = wp.from_torch(l)
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(loss, dim=len(xs), inputs=[wp_xs], outputs=[wp_l], device=wp_xs.device)
+
+    for i in range(500):
+        tape.zero()
+        tape.backward(loss=wp_l)  # xs.grad is now populated by Warp
+        opt.step()
+
+        wp_l.zero_()
+        wp.launch(loss, dim=len(xs), inputs=[wp_xs], outputs=[wp_l], device=wp_xs.device)
+        print(f"{i}\tloss: {l.item()}")
+    ```
+  </Tab>
+  <Tab title="Using wp.to_torch()">
+    ```python
+    import warp as wp
+    import numpy as np
+    import torch
+
+    @wp.kernel()
+    def loss(xs: wp.array2d(dtype=float), l: wp.array(dtype=float)):
+        tid = wp.tid()
+        wp.atomic_add(l, 0, xs[tid, 0] ** 2.0 + xs[tid, 1] ** 2.0)
+
+    # Create arrays in Warp; convert once for the optimizer
+    xs = wp.array(np.random.randn(100, 2), dtype=wp.float32, requires_grad=True)
+    l = wp.zeros(1, dtype=wp.float32, requires_grad=True)
+    opt = torch.optim.Adam([wp.to_torch(xs)], lr=0.1)
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(loss, dim=len(xs), inputs=[xs], outputs=[l], device=xs.device)
+
+    for i in range(500):
+        tape.zero()
+        tape.backward(loss=l)
+        opt.step()
+
+        l.zero_()
+        wp.launch(loss, dim=len(xs), inputs=[xs], outputs=[l], device=xs.device)
+        print(f"{i}\tloss: {l.numpy()[0]}")
+    ```
+  </Tab>
+</Tabs>
+
+### Warp kernels as custom PyTorch autograd functions
+
+#### PyTorch autograd.Function (PyTorch ≤ 2.3)
+
+Wrap Warp kernels in a `torch.autograd.Function` to plug them into PyTorch's gradient graph. The forward pass launches the kernel; the backward pass launches its adjoint:
+
+```python
+import warp as wp
+import numpy as np
+import torch
+
+@wp.func
+def rosenbrock(x: float, y: float):
+    return (1.0 - x) ** 2.0 + 100.0 * (y - x**2.0) ** 2.0
+
+@wp.kernel
+def eval_rosenbrock(xs: wp.array(dtype=wp.vec2), z: wp.array(dtype=float)):
+    i = wp.tid()
+    x = xs[i]
+    z[i] = rosenbrock(x[0], x[1])
+
+
+class Rosenbrock(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, xy, num_points):
+        ctx.xy = wp.from_torch(xy, dtype=wp.vec2, requires_grad=True)
+        ctx.num_points = num_points
+        ctx.z = wp.zeros(num_points, requires_grad=True)
+        wp.launch(kernel=eval_rosenbrock, dim=ctx.num_points,
+                  inputs=[ctx.xy], outputs=[ctx.z])
+        return wp.to_torch(ctx.z)
+
+    @staticmethod
+    def backward(ctx, adj_z):
+        ctx.z.grad = wp.from_torch(adj_z)
+        wp.launch(kernel=eval_rosenbrock, dim=ctx.num_points,
+                  inputs=[ctx.xy], outputs=[ctx.z],
+                  adj_inputs=[ctx.xy.grad], adj_outputs=[ctx.z.grad],
+                  adjoint=True)
+        return wp.to_torch(ctx.xy.grad), None
+
+
+num_points = 1500
+torch_device = wp.device_to_torch(wp.get_device())
+rng = np.random.default_rng(42)
+xy = torch.tensor(rng.normal(size=(num_points, 2)), dtype=torch.float32,
+                  requires_grad=True, device=torch_device)
+opt = torch.optim.Adam([xy], lr=5e-2)
+
+for _ in range(10000):
+    opt.zero_grad()
+    z = Rosenbrock.apply(xy, num_points)
+    z.backward(torch.ones_like(z))
+    opt.step()
+
+print(np.mean(xy.numpy(force=True), axis=0))  # approaches [1, 1]
+```
+
+#### PyTorch custom operators (PyTorch ≥ 2.4)
+
+PyTorch 2.4 introduced `torch.library.custom_op`, which treats Warp calls as opaque callables that `torch.compile()` cannot trace into — enabling safe use with `torch.compile(fullgraph=True)`:
+
+```python
+import warp as wp
+import numpy as np
+import torch
+
+@wp.func
+def rosenbrock(x: float, y: float):
+    return (1.0 - x) ** 2.0 + 100.0 * (y - x**2.0) ** 2.0
+
+@wp.kernel
+def eval_rosenbrock(xy: wp.array(dtype=wp.vec2), z: wp.array(dtype=float)):
+    i = wp.tid()
+    v = xy[i]
+    z[i] = rosenbrock(v[0], v[1])
+
+
+@torch.library.custom_op("wp::warp_rosenbrock", mutates_args=())
+def warp_rosenbrock(xy: torch.Tensor, num_points: int) -> torch.Tensor:
+    wp_xy = wp.from_torch(xy, dtype=wp.vec2)
+    wp_z = wp.zeros(num_points, dtype=wp.float32)
+    wp.launch(kernel=eval_rosenbrock, dim=num_points, inputs=[wp_xy], outputs=[wp_z])
+    return wp.to_torch(wp_z)
+
+@warp_rosenbrock.register_fake
+def _(xy, num_points):
+    return torch.empty(num_points, dtype=torch.float32)
+
+
+@torch.library.custom_op("wp::warp_rosenbrock_backward", mutates_args=())
+def warp_rosenbrock_backward(
+    xy: torch.Tensor, num_points: int, z: torch.Tensor, adj_z: torch.Tensor
+) -> torch.Tensor:
+    wp_xy = wp.from_torch(xy, dtype=wp.vec2)
+    wp_z = wp.from_torch(z, requires_grad=False)
+    wp_adj_z = wp.from_torch(adj_z, requires_grad=False)
+    wp.launch(kernel=eval_rosenbrock, dim=num_points,
+              inputs=[wp_xy], outputs=[wp_z],
+              adj_inputs=[wp_xy.grad], adj_outputs=[wp_adj_z],
+              adjoint=True)
+    return wp.to_torch(wp_xy.grad)
+
+@warp_rosenbrock_backward.register_fake
+def _(xy, num_points, z, adj_z):
+    return torch.empty_like(xy)
+
+
+def backward(ctx, adj_z):
+    ctx.xy.grad = warp_rosenbrock_backward(ctx.xy, ctx.num_points, ctx.z, adj_z)
+    return ctx.xy.grad, None
+
+def setup_context(ctx, inputs, output):
+    ctx.xy, ctx.num_points = inputs
+    ctx.z = output
+
+warp_rosenbrock.register_autograd(backward, setup_context=setup_context)
+
+# Use with torch.compile
+num_points = 1500
+torch_device = wp.device_to_torch(wp.get_device())
+rng = np.random.default_rng(42)
+xy = torch.tensor(rng.normal(size=(num_points, 2)), dtype=torch.float32,
+                  requires_grad=True, device=torch_device)
+opt = torch.optim.Adam([xy], lr=5e-2)
+
+@torch.compile(fullgraph=True)
+def forward():
+    return warp_rosenbrock(xy, num_points)
+
+for _ in range(10000):
+    opt.zero_grad()
+    z = forward()
+    z.backward(torch.ones_like(z))
+    opt.step()
+```
+
+### Performance: deferred gradient allocation
+
+PyTorch defers gradient memory allocation until it is first needed. When `wp.from_torch()` encounters a tensor with `requires_grad=True` but no `.grad`, it forces immediate allocation — and PyTorch may later trigger a device-wide synchronization when it detects externally allocated gradient buffers.
+
+This is most impactful when **new tensors are created every iteration** (e.g., via `.clone().detach().requires_grad_(True)`). Three mitigation strategies are available:
+
+<AccordionGroup>
+  <Accordion title="Solution A: pass requires_grad=False to wp.from_torch()">
+    The simplest fix. Prevents Warp from auto-allocating gradients. Manage gradient tensors separately in your backward pass.
+
+    ```python
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        device = wp.device_from_torch(a.device)
+        output = torch.empty(N, device=a.device)
+        wp.launch(
+            kernel=forward_kernel, dim=N, device=device,
+            inputs=[
+                wp.from_torch(a, requires_grad=False),
+                wp.from_torch(b, requires_grad=False),
+                wp.from_torch(output, requires_grad=False),
+            ],
+        )
+        return output
+    ```
+  </Accordion>
+  <Accordion title="Solution B: detach tensors before passing to Warp">
+    Removes tensors from PyTorch's computational graph, eliminating any `requires_grad` state before Warp sees them.
+
+    ```python
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.a = a.detach()
+        ctx.b = b.detach()
+        device = wp.device_from_torch(a.device)
+        output = torch.empty(N, device=a.device)
+        wp.launch(
+            kernel=forward_kernel, dim=N, device=device,
+            inputs=[ctx.a, ctx.b, output],
+        )
+        return output
+    ```
+  </Accordion>
+  <Accordion title="Solution C: pre-allocate gradients with PyTorch">
+    Pre-allocate `.grad` using PyTorch's caching allocator before passing the tensor to Warp, so no external allocation occurs later.
+
+    ```python
+    @staticmethod
+    def forward(ctx, a, b):
+        if a.grad is None:
+            a.grad = torch.empty_like(a)
+        if b.grad is None:
+            b.grad = torch.empty_like(b)
+        ctx.save_for_backward(a, b)
+        # ... launch forward kernel ...
+    ```
+
+    This approach is required when using Warp's `Tape` for automatic differentiation instead of analytic gradient kernels.
+  </Accordion>
+</AccordionGroup>
+
+Benchmarking on N=300,000,000 elements:
+
+| Approach | Time | Speedup |
+|---|---|---|
+| Baseline (with sync overhead) | 98 ms | 1× |
+| Solution A (`requires_grad=False`) | 23 ms | 4.3× |
+| Solution B (detach) | 22 ms | 4.4× |
+| Solution C (pre-allocate) | 29 ms | 3.4× |
+
+### Performance: conversion overhead
+
+`wp.from_torch()` always has some CPU overhead. For tight loops that create a new tensor each iteration, use `return_ctype=True` to skip allocating a `wp.array` object entirely:
+
+```python
+for n in range(1, 10):
+    x_t = torch.arange(n, dtype=torch.float32, device=device)
+    y_t = torch.ones(n, dtype=torch.float32, device=device)
+
+    # Low-level array descriptors — fastest for per-iteration tensors
+    x_ctype = wp.from_torch(x_t, return_ctype=True)
+    y_ctype = wp.from_torch(y_t, return_ctype=True)
+
+    wp.launch(saxpy, dim=n, inputs=[x_ctype, y_ctype, 1.0], device=device)
+```
+
+For loops where the **same tensors** are reused, convert once and reuse the Warp array:
+
+```python
+x_w = wp.from_torch(x_t)
+y_w = wp.from_torch(y_t)
+
+for i in range(10):
+    wp.launch(saxpy, dim=n, inputs=[x_w, y_w, 1.0], device=device)
+```
+
+Benchmark comparison (`warp.examples.benchmarks.benchmark_interop_torch`):
+
+| Method | Time |
+|---|---|
+| `from_torch(...)` | 5095 ms |
+| `from_torch(..., return_ctype=True)` | 2113 ms |
+| Direct PyTorch tensor | 2950 ms |
+
+### Data type mapping
+
+| Warp type | PyTorch type |
+|---|---|
+| `wp.float16` | `torch.float16` |
+| `wp.float32` | `torch.float32` |
+| `wp.float64` | `torch.float64` |
+| `wp.int8` | `torch.int8` |
+| `wp.int16` | `torch.int16` |
+| `wp.int32` | `torch.int32` |
+| `wp.int64` | `torch.int64` |
+| `wp.uint8` | `torch.uint8` |
+| `wp.uint16` | `torch.int16` (aliased) |
+| `wp.uint32` | `torch.int32` (aliased) |
+| `wp.uint64` | `torch.int64` (aliased) |
+| `wp.bool` | `torch.bool` |
+
+<Warning>
+`torch.bfloat16`, `torch.complex64`, and `torch.complex128` are not currently supported in Warp.
+</Warning>
+
+---
+
+## JAX
+
+### Array conversion
+
+`wp.from_jax()` and `wp.to_jax()` convert between Warp arrays and JAX arrays without copying data. Both functions use the DLPack protocol internally:
+
+```python
+import warp as wp
+import jax.numpy as jnp
+
+jax_array = jnp.arange(64, dtype=jnp.float32)
+
+# JAX array → Warp array (zero-copy via DLPack)
+warp_array = wp.from_jax(jax_array)
+
+# Warp array → JAX array (zero-copy via DLPack)
+jax_array = wp.to_jax(warp_array)
+```
+
+<Tip>
+For finer control over stream synchronization, use the DLPack protocol directly: `wp.from_dlpack()` and `wp.to_dlpack()`. See the [DLPack section](/interop/numpy-cupy#dlpack) for details.
+</Tip>
+
+### JAX primitives via jax_experimental
+
+The `warp.jax_experimental` module lets you wrap Warp kernels as JAX primitives callable inside `@jax.jit` functions:
+
+```python
+import warp as wp
+import jax
+import jax.numpy as jnp
+from warp.jax_experimental import jax_kernel
+
+@wp.kernel
+def triple_kernel(input: wp.array(dtype=float), output: wp.array(dtype=float)):
+    tid = wp.tid()
+    output[tid] = 3.0 * input[tid]
+
+# Wrap the kernel as a JAX primitive
+jax_triple = jax_kernel(triple_kernel)
+
+@jax.jit
+def f():
+    x = jnp.arange(0, 64, dtype=jnp.float32)
+    return jax_triple(x)
+
+print(f())
+```
+
+#### Input and output semantics
+
+Input arguments must come before output arguments in the kernel signature. The number of outputs defaults to 1; specify `num_outputs` for multiple outputs.
+
+<CodeGroup>
+
+```python Two inputs, one output
+import jax
+import jax.numpy as jnp
+import warp as wp
+from warp.jax_experimental import jax_kernel
+
+@wp.kernel
+def add_kernel(a: wp.array(dtype=int), b: wp.array(dtype=int), output: wp.array(dtype=int)):
+    tid = wp.tid()
+    output[tid] = a[tid] + b[tid]
+
+jax_add = jax_kernel(add_kernel)
+
+@jax.jit
+def f():
+    n = 10
+    a = jnp.arange(n, dtype=jnp.int32)
+    b = jnp.ones(n, dtype=jnp.int32)
+    return jax_add(a, b)
+
+print(f())
+```
+
+```python One input, two outputs
+import math
+import jax
+import jax.numpy as jnp
+import warp as wp
+from warp.jax_experimental import jax_kernel
+
+@wp.kernel
+def sincos_kernel(
+    angle: wp.array(dtype=float),
+    sin_out: wp.array(dtype=float),
+    cos_out: wp.array(dtype=float),
+):
+    tid = wp.tid()
+    sin_out[tid] = wp.sin(angle[tid])
+    cos_out[tid] = wp.cos(angle[tid])
+
+jax_sincos = jax_kernel(sincos_kernel, num_outputs=2)
+
+@jax.jit
+def f():
+    a = jnp.linspace(0, 2 * math.pi, 32)
+    return jax_sincos(a)
+
+s, c = f()
+```
+
+</CodeGroup>
+
+#### Scalar inputs
+
+Scalar arguments must be constant or declared as `static_argnames` in JAX:
+
+```python
+from functools import partial
+
+@wp.kernel
+def scale_kernel(a: wp.array(dtype=float), s: float, output: wp.array(dtype=float)):
+    tid = wp.tid()
+    output[tid] = a[tid] * s
+
+jax_scale = jax_kernel(scale_kernel)
+
+# Scalars must be static — mark them with static_argnames
+@partial(jax.jit, static_argnames=["s"])
+def f(a, s):
+    return jax_scale(a, s)
+
+a = jnp.arange(10, dtype=jnp.float32)
+print(f(a, 2.0))
+```
+
+#### Vector and matrix arrays
+
+Warp vector/matrix types are packed into extra inner dimensions of JAX arrays. A `wp.vec3` array maps to a JAX array of shape `(..., 3)`, and a `wp.mat22` array maps to shape `(..., 2, 2)`:
+
+```python
+@wp.kernel
+def vecmat_kernel(
+    a: wp.array(dtype=float),
+    b: wp.array(dtype=wp.vec3),
+    c: wp.array(dtype=wp.mat22),
+    d: wp.array(dtype=float),
+    e: wp.array(dtype=wp.vec3),
+    f: wp.array(dtype=wp.mat22),
+):
+    ...
+
+jax_vecmat = jax_kernel(vecmat_kernel, num_outputs=3)
+
+@jax.jit
+def f():
+    n = 10
+    a = jnp.zeros(n, dtype=jnp.float32)          # scalar array
+    b = jnp.zeros((n, 3), dtype=jnp.float32)     # vec3 array
+    c = jnp.zeros((n, 2, 2), dtype=jnp.float32)  # mat22 array
+    d, e, f_out = jax_vecmat(a, b, c)
+```
+
+#### VMAP support
+
+Use `jax.vmap` over batched inputs. The `vmap_method` argument controls how the callback handles vectorization (default: `"broadcast_all"`):
+
+```python
+jax_add = jax_kernel(add_kernel)
+
+a = jnp.arange(3 * 4, dtype=jnp.float32).reshape((3, 4))
+b = jnp.ones(3 * 4, dtype=jnp.float32).reshape((3, 4))
+
+(output,) = jax.jit(jax.vmap(jax_add))(a, b)
+print(output)
+```
+
+#### JAX automatic differentiation
+
+Enable VJP (reverse-mode AD) for a kernel by passing `enable_backward=True`:
+
+```python
+from functools import partial
+import jax
+import jax.numpy as jnp
+import warp as wp
+from warp.jax_experimental import jax_kernel
+
+@wp.kernel
+def scale_sum_square(
+    a: wp.array(dtype=float),
+    b: wp.array(dtype=float),
+    s: float,
+    out: wp.array(dtype=float),
+):
+    tid = wp.tid()
+    out[tid] = (a[tid] * s + b[tid]) ** 2.0
+
+jax_scale = jax_kernel(scale_sum_square, num_outputs=1, enable_backward=True)
+
+@partial(jax.jit, static_argnames=["s"])
+def loss(a, b, s):
+    (out,) = jax_scale(a, b, s)
+    return jnp.sum(out)
+
+n = 16
+a = jnp.arange(n, dtype=jnp.float32)
+b = jnp.ones(n, dtype=jnp.float32)
+da, db = jax.grad(loss, argnums=(0, 1))(a, b, 2.0)
+```
+
+<Warning>
+JAX autodiff via `enable_backward=True` is experimental. Scalar inputs must be static; `in_out_argnames` and custom `launch_dims`/`output_dims` are not yet supported when `enable_backward=True`.
+</Warning>
+
+#### Calling annotated Python functions
+
+Use `jax_callable` to call a Python function that launches multiple Warp kernels from JAX:
+
+```python
+from warp.jax_experimental import jax_callable
+
+def example_func(
+    a: wp.array(dtype=float),
+    b: wp.array(dtype=wp.vec2),
+    s: float,
+    c: wp.array(dtype=float),
+    d: wp.array(dtype=wp.vec2),
+):
+    wp.launch(scale_kernel, dim=a.shape, inputs=[a, s], outputs=[c])
+    wp.launch(scale_vec_kernel, dim=b.shape, inputs=[b, s], outputs=[d])
+
+jax_func = jax_callable(example_func, num_outputs=2)
+```
+
+### Distributed multi-GPU with JAX shard_map
+
+Warp works with JAX's `shard_map` for multi-GPU distribution. Initialize the JAX distributed environment first:
+
+```python
+import jax
+jax.distributed.initialize()  # must be first JAX call
+```
+
+Then use `shard_map` to distribute Warp kernel launches:
+
+```python
+from jax.experimental.shard_map import shard_map
+from jax.sharding import PartitionSpec as P
+from warp.jax_experimental import jax_kernel
+
+@wp.kernel
+def multiply_by_two_kernel(a_in: wp.array(dtype=float), a_out: wp.array(dtype=float)):
+    index = wp.tid()
+    a_out[index] = a_in[index] * 2.0
+
+jax_warp_multiply = jax_kernel(multiply_by_two_kernel)
+
+def sharded_operator(a_in):
+    result = jax_warp_multiply(a_in)[0]
+    return result
+
+output = shard_map(
+    sharded_operator,
+    mesh=jax.sharding.Mesh(np.array(jax.devices()), "x"),
+    in_specs=(P("x"),),
+    out_specs=P("x"),
+    check_rep=False,
+)(sharded_input)
+```
+
+---
+
+## Paddle
+
+Warp provides `wp.from_paddle()` and `wp.to_paddle()` for zero-copy interoperability with PaddlePaddle. The API mirrors the PyTorch integration:
+
+```python
+import warp as wp
+import paddle
+
+w = wp.array([1.0, 2.0, 3.0], dtype=float, device="cpu")
+
+# Warp array → Paddle tensor (zero-copy)
+t = wp.to_paddle(w)
+
+# Paddle tensor → Warp array (zero-copy)
+w = wp.from_paddle(t)
+```
+
+Gradient tensors are also shared. Use `wp.stream_from_paddle()` to share CUDA streams.
+
+### Paddle optimization example
+
+```python
+import warp as wp
+import paddle
+
+@wp.kernel()
+def loss(xs: wp.array2d(dtype=float), l: wp.array(dtype=float)):
+    tid = wp.tid()
+    wp.atomic_add(l, 0, xs[tid, 0] ** 2.0 + xs[tid, 1] ** 2.0)
+
+xs = paddle.randn([100, 2])
+xs.stop_gradient = False
+l = paddle.zeros([1])
+l.stop_gradient = False
+opt = paddle.optimizer.Adam(learning_rate=0.1, parameters=[xs])
+
+wp_xs = wp.from_paddle(xs)
+wp_l = wp.from_paddle(l)
+
+tape = wp.Tape()
+with tape:
+    wp.launch(loss, dim=len(xs), inputs=[wp_xs], outputs=[wp_l], device=wp_xs.device)
+
+for i in range(500):
+    tape.zero()
+    tape.backward(loss=wp_l)
+    opt.step()
+
+    wp_l.zero_()
+    wp.launch(loss, dim=len(xs), inputs=[wp_xs], outputs=[wp_l], device=wp_xs.device)
+    print(f"{i}\tloss: {l.item()}")
+```
+
+<Tip>
+The same `return_ctype=True` optimization available for `wp.from_torch()` applies to `wp.from_paddle()`. Use it when new Paddle tensors are created every iteration to avoid `wp.array` object overhead.
+</Tip>

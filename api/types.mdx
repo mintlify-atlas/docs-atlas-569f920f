@@ -1,0 +1,523 @@
+---
+title: "Warp Type System: Arrays, Vectors, Matrices"
+description: "Reference for all Warp data types: scalar, vector, matrix, quaternion, transform, spatial, arrays, indexed arrays, and the constant type."
+keywords: ["warp", "types", "array", "vec3", "mat33", "quaternion", "transform", "dtype"]
+---
+
+NVIDIA Warp provides a rich type system that maps directly to GPU-native data representations. Every type used in a kernel argument or struct field must be a Warp type. This page documents all built-in types, their aliases, and how to construct them from Python host code.
+
+<Note>
+  Inside kernels, types are inferred at compile time from annotations. On the host, type constructors work like regular Python callables.
+</Note>
+
+---
+
+## Scalar types
+
+Scalar types are the atomic numeric building blocks of all Warp types.
+
+| Type | Python alias | Width | Description |
+|------|-------------|-------|-------------|
+| `wp.bool` | — | 1 bit | Boolean |
+| `wp.int8` | — | 8-bit | Signed integer |
+| `wp.uint8` | — | 8-bit | Unsigned integer |
+| `wp.int16` | — | 16-bit | Signed integer |
+| `wp.uint16` | — | 16-bit | Unsigned integer |
+| `wp.int32` | `int` | 32-bit | Signed integer (default for `int`) |
+| `wp.uint32` | — | 32-bit | Unsigned integer |
+| `wp.int64` | — | 64-bit | Signed integer |
+| `wp.uint64` | — | 64-bit | Unsigned integer |
+| `wp.float16` | — | 16-bit | Half-precision float |
+| `wp.float32` | `float` | 32-bit | Single-precision float (default for `float`) |
+| `wp.float64` | — | 64-bit | Double-precision float |
+
+<Note>
+  Python's built-in `int` maps to `wp.int32` and `float` maps to `wp.float32` inside Warp kernels.
+</Note>
+
+```python
+import warp as wp
+
+x = wp.float32(3.14)
+n = wp.int32(42)
+h = wp.float16(1.0)
+```
+
+### Type annotation TypeVars
+
+For writing generic functions and overloads, Warp provides abstract type variables:
+
+| Symbol | Description |
+|--------|-------------|
+| `wp.Scalar` | Any scalar type (int or float) |
+| `wp.Float` | Any floating-point scalar type |
+| `wp.Int` | Any integer scalar type |
+
+---
+
+## Vector types
+
+Warp provides fixed-length vector types for 2, 3, and 4 components. Each comes in multiple precision variants.
+
+### Naming convention
+
+```
+vec{N}{suffix}
+```
+
+Where `N` is the length (2, 3, or 4) and `suffix` encodes the element type:
+
+| Suffix | Element type |
+|--------|-------------|
+| _(none)_ | `float32` (default) |
+| `f` | `float32` |
+| `d` | `float64` |
+| `h` | `float16` |
+| `i` | `int32` |
+| `ui` | `uint32` |
+| `b` | `int8` |
+| `ub` | `uint8` |
+| `s` | `int16` |
+| `us` | `uint16` |
+| `l` | `int64` |
+| `ul` | `uint64` |
+
+### vec2 types
+
+`wp.vec2`, `wp.vec2f`, `wp.vec2d`, `wp.vec2h`, `wp.vec2i`, `wp.vec2ui`, `wp.vec2b`, `wp.vec2ub`, `wp.vec2s`, `wp.vec2us`, `wp.vec2l`, `wp.vec2ul`
+
+### vec3 types
+
+`wp.vec3`, `wp.vec3f`, `wp.vec3d`, `wp.vec3h`, `wp.vec3i`, `wp.vec3ui`, `wp.vec3b`, `wp.vec3ub`, `wp.vec3s`, `wp.vec3us`, `wp.vec3l`, `wp.vec3ul`
+
+### vec4 types
+
+`wp.vec4`, `wp.vec4f`, `wp.vec4d`, `wp.vec4h`, `wp.vec4i`, `wp.vec4ui`, `wp.vec4b`, `wp.vec4ub`, `wp.vec4s`, `wp.vec4us`, `wp.vec4l`, `wp.vec4ul`
+
+### Constructing vectors
+
+```python
+# Default float32 vectors
+a = wp.vec3(1.0, 2.0, 3.0)
+b = wp.vec3f(0.0, 1.0, 0.0)   # same as vec3
+c = wp.vec3d(1.0, 2.0, 3.0)   # float64 precision
+
+# Integer vectors
+idx = wp.vec3i(0, 1, 2)
+
+# Component access
+print(a.x, a.y, a.z)          # 1.0 2.0 3.0
+print(a[0], a[1], a[2])       # 1.0 2.0 3.0
+
+# Arithmetic (host and device)
+result = a + b
+scaled = a * 2.0
+```
+
+### Kernel usage
+
+```python
+@wp.kernel
+def normalize_vectors(
+    vecs: wp.array(dtype=wp.vec3),
+    out: wp.array(dtype=wp.vec3),
+):
+    i = wp.tid()
+    out[i] = wp.normalize(vecs[i])
+```
+
+---
+
+## Matrix types
+
+Fixed-size matrix types for 2×2, 3×3, and 4×4 shapes with precision variants.
+
+### Naming convention
+
+```
+mat{R}{C}{suffix}
+```
+
+Where `R` and `C` are rows and columns (currently only square: 22, 33, 44), and suffix follows the same convention as vectors.
+
+| Type | Shape | Description |
+|------|-------|-------------|
+| `wp.mat22` / `wp.mat22f` | 2×2 | Single-precision |
+| `wp.mat22d` | 2×2 | Double-precision |
+| `wp.mat22h` | 2×2 | Half-precision |
+| `wp.mat33` / `wp.mat33f` | 3×3 | Single-precision |
+| `wp.mat33d` | 3×3 | Double-precision |
+| `wp.mat33h` | 3×3 | Half-precision |
+| `wp.mat44` / `wp.mat44f` | 4×4 | Single-precision |
+| `wp.mat44d` | 4×4 | Double-precision |
+| `wp.mat44h` | 4×4 | Half-precision |
+
+### Constructing matrices
+
+```python
+# Identity matrix
+I = wp.mat33(
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.0, 1.0,
+)
+
+# From rows
+R = wp.matrix_from_rows(
+    wp.vec3(1.0, 0.0, 0.0),
+    wp.vec3(0.0, 1.0, 0.0),
+    wp.vec3(0.0, 0.0, 1.0),
+)
+
+# From columns
+C = wp.matrix_from_cols(
+    wp.vec3(1.0, 0.0, 0.0),
+    wp.vec3(0.0, 1.0, 0.0),
+    wp.vec3(0.0, 0.0, 1.0),
+)
+
+# Element access
+m = wp.mat33(1.0, 2.0, 3.0,  4.0, 5.0, 6.0,  7.0, 8.0, 9.0)
+print(m[0, 0])  # 1.0
+print(m[1, 2])  # 6.0
+```
+
+### `wp.matrix_from_cols()`
+
+```python
+wp.matrix_from_cols(*columns) -> matrix
+```
+
+Construct a matrix from column vectors.
+
+### `wp.matrix_from_rows()`
+
+```python
+wp.matrix_from_rows(*rows) -> matrix
+```
+
+Construct a matrix from row vectors.
+
+---
+
+## Quaternion types
+
+Quaternions represent 3D rotations and are stored as `(x, y, z, w)` with the scalar part last.
+
+| Type | Element type |
+|------|-------------|
+| `wp.quat` / `wp.quatf` | `float32` |
+| `wp.quatd` | `float64` |
+| `wp.quath` | `float16` |
+
+### Constructing quaternions
+
+```python
+# From components (x, y, z, w)
+q = wp.quat(0.0, 0.0, 0.0, 1.0)      # identity quaternion
+
+# From axis-angle (inside kernels via wp.quat_from_axis_angle)
+# On the host, use wp.quat_between_vectors or construct directly
+
+# Identity quaternion
+q_id = wp.quatf(0.0, 0.0, 0.0, 1.0)
+
+# Component access
+print(q.x, q.y, q.z, q.w)
+```
+
+### `wp.quat_between_vectors()`
+
+```python
+wp.quat_between_vectors(a: vec3, b: vec3) -> quat
+```
+
+Return the shortest-arc quaternion that rotates vector `a` to align with vector `b`.
+
+---
+
+## Transform types
+
+Transforms combine a translation (3D vector) and a rotation (quaternion) into a rigid-body transformation. Stored as 7 floats: `(p.x, p.y, p.z, q.x, q.y, q.z, q.w)`.
+
+| Type | Element type |
+|------|-------------|
+| `wp.transform` / `wp.transformf` | `float32` |
+| `wp.transformd` | `float64` |
+| `wp.transformh` | `float16` |
+
+### Constructing transforms
+
+```python
+# From position and quaternion
+p = wp.vec3(1.0, 0.0, 0.0)
+q = wp.quat(0.0, 0.0, 0.0, 1.0)  # identity rotation
+T = wp.transform(p, q)
+
+# Component access
+print(T.p)  # translation vec3
+print(T.q)  # rotation quaternion
+```
+
+### `wp.transform_expand()`
+
+```python
+wp.transform_expand(t: transform) -> mat44
+```
+
+Expand a Warp `transform` into a 4×4 homogeneous transformation matrix.
+
+---
+
+## Spatial vector and matrix types
+
+Six-dimensional screw vectors and 6×6 spatial matrices for rigid body dynamics following Featherstone's notation.
+
+### Spatial vectors
+
+| Type | Element type |
+|------|-------------|
+| `wp.spatial_vector` / `wp.spatial_vectorf` | `float32` |
+| `wp.spatial_vectord` | `float64` |
+| `wp.spatial_vectorh` | `float16` |
+
+```python
+# From two 3D vectors (angular, linear)
+w = wp.vec3(0.0, 0.0, 1.0)   # angular component
+v = wp.vec3(1.0, 0.0, 0.0)   # linear component
+sv = wp.spatial_vector(w, v)
+
+# From 6 scalars
+sv2 = wp.spatial_vector(0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+```
+
+### Spatial matrices
+
+| Type | Element type |
+|------|-------------|
+| `wp.spatial_matrix` / `wp.spatial_matrixf` | `float32` |
+| `wp.spatial_matrixd` | `float64` |
+| `wp.spatial_matrixh` | `float16` |
+
+---
+
+## Arrays
+
+### `wp.array`
+
+```python
+wp.array(
+    data: list | tuple | ndarray | None = None,
+    dtype: type = Any,
+    shape: int | tuple[int, ...] | None = None,
+    strides: tuple[int, ...] | None = None,
+    ptr: int | None = None,
+    capacity: int | None = None,
+    device: DeviceLike = None,
+    pinned: bool = False,
+    copy: bool = True,
+    deleter: Callable | None = None,
+    ndim: int | None = None,
+    grad: array | None = None,
+    requires_grad: bool = False,
+)
+```
+
+The fundamental Warp array type. A contiguous, fixed-size, multi-dimensional buffer of a single element type residing on a CPU or CUDA device.
+
+<ParamField path="data" type="list | tuple | ndarray | None" default="None">
+  Source data to initialize the array from. Accepts Python lists, tuples, and NumPy arrays.
+</ParamField>
+
+<ParamField path="dtype" type="type" default="Any">
+  Element type. Accepts any Warp scalar, vector, matrix, quaternion, transform, or struct type. `int` maps to `wp.int32` and `float` maps to `wp.float32`.
+</ParamField>
+
+<ParamField path="shape" type="int | tuple[int, ...] | None" default="None">
+  Array dimensions. A scalar integer creates a 1D array.
+</ParamField>
+
+<ParamField path="device" type="DeviceLike" default="None">
+  Target device. Defaults to the current default device.
+</ParamField>
+
+<ParamField path="requires_grad" type="bool" default="False">
+  When `True`, gradient accumulation is enabled for this array and `arr.grad` is allocated automatically.
+</ParamField>
+
+<ParamField path="pinned" type="bool" default="False">
+  Allocate in pinned (page-locked) CPU memory to enable asynchronous host–device transfers. Only applicable when `device="cpu"`.
+</ParamField>
+
+<ParamField path="copy" type="bool" default="True">
+  Whether to copy incoming `data` to the target device. Set to `False` to alias the existing memory (requires `data` to already reside on `device`).
+</ParamField>
+
+**Key attributes:**
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `dtype` | type | Element type |
+| `shape` | tuple[int, ...] | Array dimensions |
+| `ndim` | int | Number of dimensions |
+| `size` | int | Total number of elements |
+| `device` | Device | Device where memory resides |
+| `requires_grad` | bool | Gradient tracking enabled |
+| `grad` | array \| None | Gradient array |
+| `ptr` | int | Raw pointer to memory |
+
+**Key methods:**
+
+| Method | Description |
+|--------|-------------|
+| `arr.numpy()` | Copy to a NumPy array (synchronizes the device) |
+| `arr.list()` | Copy to a Python list |
+| `arr.zero_()` | Fill with zeros in-place |
+| `arr.fill_(value)` | Fill with `value` in-place |
+| `arr.flatten()` | Return a 1D view |
+| `arr.reshape(shape)` | Return a view with the new shape |
+| `arr.to(device)` | Return a copy on the given device |
+
+**Construction examples:**
+
+```python
+import warp as wp
+import numpy as np
+
+# From a Python list
+arr = wp.array([1.0, 2.0, 3.0], dtype=float, device="cpu")
+
+# From a NumPy array
+np_arr = np.ones((128, 3), dtype=np.float32)
+arr2 = wp.array(np_arr, dtype=wp.vec3, device="cuda")
+
+# Allocate uninitialized
+arr3 = wp.empty(shape=(1024,), dtype=wp.vec3, device="cuda")
+
+# With gradient tracking
+arr4 = wp.array([1.0, 2.0], dtype=float, device="cuda", requires_grad=True)
+print(arr4.grad)  # allocated automatically
+```
+
+### Typed aliases
+
+For convenience, Warp exports typed array aliases:
+
+| Type | Equivalent |
+|------|-----------|
+| `wp.array1d[T]` | 1D `wp.array` of element type `T` |
+| `wp.array2d[T]` | 2D `wp.array` |
+| `wp.array3d[T]` | 3D `wp.array` |
+| `wp.array4d[T]` | 4D `wp.array` |
+
+Use these in kernel annotations to explicitly constrain dimensionality:
+
+```python
+@wp.kernel
+def grid_op(data: wp.array2d(dtype=float)):
+    i, j = wp.tid()
+    data[i, j] = data[i, j] * 2.0
+```
+
+---
+
+## Indexed arrays
+
+An indexed array (`wp.indexedarray`) wraps an existing array with an index buffer, providing indirect addressing. The `i`th element of an indexed array returns `base[indices[i]]`.
+
+| Type | Description |
+|------|-------------|
+| `wp.indexedarray` | Indexed array (any dimensionality) |
+| `wp.indexedarray1d[T]` | 1D indexed array |
+| `wp.indexedarray2d[T]` | 2D indexed array |
+| `wp.indexedarray3d[T]` | 3D indexed array |
+| `wp.indexedarray4d[T]` | 4D indexed array |
+
+```python
+base = wp.array([10.0, 20.0, 30.0, 40.0], dtype=float, device="cuda")
+indices = wp.array([0, 2, 1], dtype=int, device="cuda")
+
+idx_arr = wp.indexedarray(base, [indices])
+
+@wp.kernel
+def read_indexed(arr: wp.indexedarray1d(dtype=float)):
+    i = wp.tid()
+    wp.print(arr[i])  # prints 10.0, 30.0, 20.0
+```
+
+---
+
+## Constants
+
+### `wp.constant`
+
+```python
+wp.constant(value)
+```
+
+Declare a compile-time constant accessible inside kernels. The value is embedded as a literal in the generated native code, enabling use in array-size expressions and static conditions.
+
+```python
+NUM_PARTICLES = wp.constant(1024)
+GRAVITY = wp.constant(wp.vec3(0.0, -9.81, 0.0))
+
+@wp.kernel
+def simulate(pos: wp.array(dtype=wp.vec3)):
+    i = wp.tid()
+    pos[i] = pos[i] + GRAVITY * 0.016
+```
+
+<Note>
+  `wp.constant` values must be of a Warp scalar, vector, matrix, or quaternion type. Python `int` and `float` are automatically promoted to `wp.int32` and `wp.float32` respectively.
+</Note>
+
+---
+
+## Custom types with `@wp.struct`
+
+Define compound types that can be used as array element types or kernel arguments:
+
+```python
+@wp.struct
+class RigidBody:
+    position: wp.vec3
+    orientation: wp.quat
+    linear_velocity: wp.vec3
+    angular_velocity: wp.vec3
+    mass: float
+
+# Use as array element type
+bodies = wp.zeros(100, dtype=RigidBody, device="cuda")
+
+# Access struct fields in kernels
+@wp.kernel
+def integrate(bodies: wp.array(dtype=RigidBody), dt: float):
+    i = wp.tid()
+    bodies[i].position = bodies[i].position + bodies[i].linear_velocity * dt
+```
+
+---
+
+## NumPy type mapping
+
+| NumPy dtype | Warp type |
+|-------------|-----------|
+| `np.bool_` | `wp.bool` |
+| `np.int8` | `wp.int8` |
+| `np.uint8` | `wp.uint8` |
+| `np.int16` | `wp.int16` |
+| `np.uint16` | `wp.uint16` |
+| `np.int32` | `wp.int32` |
+| `np.uint32` | `wp.uint32` |
+| `np.int64` | `wp.int64` |
+| `np.uint64` | `wp.uint64` |
+| `np.float16` | `wp.float16` |
+| `np.float32` | `wp.float32` |
+| `np.float64` | `wp.float64` |
+
+```python
+import numpy as np
+
+np_dtype = wp.dtype_to_numpy(wp.float32)    # -> np.float32
+wp_dtype = wp.dtype_from_numpy(np.float64)  # -> wp.float64
+```

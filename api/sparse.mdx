@@ -1,0 +1,421 @@
+---
+title: "warp.sparse: Sparse Linear Algebra"
+description: "API reference for warp.sparse, NVIDIA Warp's GPU-accelerated Block Sparse Row (BSR/CSR) matrix module for simulation and FEM linear system assembly."
+---
+
+The `warp.sparse` module in NVIDIA Warp implements GPU-accelerated sparse linear algebra operations for simulation. It provides Block Sparse Row (BSR) matrices with arbitrary block sizes, with Compressed Sparse Row (CSR) matrices supported as the special case of 1×1 blocks. The `BsrMatrix` class supports operator overloading (`+`, `-`, `*`, `@`) for intuitive matrix expressions, plus lower-level functions for precise allocation control.
+
+<Note>
+  `warp.sparse` must be explicitly imported: `import warp.sparse as sparse`
+</Note>
+
+## BsrMatrix class
+
+`BsrMatrix` is the central data structure for sparse matrices. It should not be constructed directly; use factory functions like `bsr_zeros` or `bsr_from_triplets` instead.
+
+```python
+class BsrMatrix[BlockType]:
+    nrow: int       # Number of block rows
+    ncol: int       # Number of block columns
+    nnz: int        # Upper bound on non-zero blocks
+    offsets: wp.array(dtype=int)   # Row offset array (size >= nrow+1)
+    columns: wp.array(dtype=int)   # Block column indices (size >= nnz)
+    values: wp.array(dtype=BlockType)  # Block values (size >= nnz)
+```
+
+**Key properties:**
+
+| Property | Type | Description |
+|---|---|---|
+| `shape` | `tuple[int, int]` | Full matrix shape (block dims × block shape) |
+| `block_shape` | `tuple[int, int]` | Shape of individual blocks |
+| `block_size` | `int` | Number of scalars per block |
+| `dtype` | `type` | Block data type |
+| `scalar_type` | `type` | Scalar type for individual block coefficients |
+| `device` | `Device` | Device where arrays are allocated |
+| `requires_grad` | `bool` | Whether the matrix participates in autodiff |
+
+**Key methods:**
+
+| Method | Description |
+|---|---|
+| `nnz_sync()` | Sync the exact non-zero count from device and return it |
+| `uncompress_rows(out=None)` | Expand compressed row offsets to per-block row indices |
+| `transpose()` | Return a transposed view |
+| `scalar_values` | Access the `values` array as a 3D scalar array |
+
+<Warning>
+  `BsrMatrix.nnz` is an **upper bound** — the exact count is stored on the device at `offsets[nrow]`. Call `nnz_sync()` when you need the precise value on the host, but avoid doing so inside performance-critical loops or CUDA graph captures.
+</Warning>
+
+---
+
+## Creating matrices
+
+<Accordion title="bsr_zeros()">
+
+Construct an empty BSR or CSR matrix.
+
+```python
+sparse.bsr_zeros(
+    rows_of_blocks: int,
+    cols_of_blocks: int,
+    block_type: type,
+    device: wp.DeviceLike = None,
+) -> BsrMatrix
+```
+
+<ParamField path="rows_of_blocks" type="int" required>
+  Number of block rows.
+</ParamField>
+<ParamField path="cols_of_blocks" type="int" required>
+  Number of block columns.
+</ParamField>
+<ParamField path="block_type" type="type" required>
+  Block type. Use a scalar (e.g. `wp.float32`) for CSR, or a matrix type (e.g. `wp.mat33`) for BSR.
+</ParamField>
+
+<ResponseField name="return" type="BsrMatrix">
+  A zero matrix with no non-zero blocks.
+</ResponseField>
+
+```python
+import warp as wp
+import warp.sparse as sparse
+
+# 4x4 CSR matrix (1x1 blocks)
+A_csr = sparse.bsr_zeros(4, 4, wp.float32, device="cuda")
+
+# 2x2 BSR matrix with 3x3 blocks (6x6 total)
+A_bsr = sparse.bsr_zeros(2, 2, wp.mat33, device="cuda")
+```
+
+</Accordion>
+
+<Accordion title="bsr_set_from_triplets()">
+
+Fill an existing BSR matrix from coordinate-format (COO) triplets, replacing any existing content.
+
+```python
+sparse.bsr_set_from_triplets(
+    dest: BsrMatrix,
+    rows: wp.array,
+    columns: wp.array,
+    values: wp.array = None,
+    count: wp.array = None,
+    prune_numerical_zeros: bool = True,
+    masked: bool = False,
+)
+```
+
+<ParamField path="dest" type="BsrMatrix" required>
+  Destination matrix to populate.
+</ParamField>
+<ParamField path="rows" type="wp.array(dtype=int)" required>
+  Block row index for each triplet.
+</ParamField>
+<ParamField path="columns" type="wp.array(dtype=int)" required>
+  Block column index for each triplet.
+</ParamField>
+<ParamField path="values" type="wp.array">
+  Block values. Can be a 1D array with the block type or a 3D array with the scalar type. If `None`, values are allocated but left uninitialized.
+</ParamField>
+<ParamField path="prune_numerical_zeros" type="bool">
+  Discard structurally zero blocks. Defaults to `True`.
+</ParamField>
+<ParamField path="masked" type="bool">
+  If `True`, only update blocks that already exist as non-zeros in `dest`.
+</ParamField>
+
+```python
+rows   = wp.array([0, 1, 2], dtype=int, device="cuda")
+cols   = wp.array([0, 1, 2], dtype=int, device="cuda")
+vals   = wp.array([1.0, 2.0, 3.0], dtype=float, device="cuda")
+
+A = sparse.bsr_zeros(3, 3, wp.float32, device="cuda")
+sparse.bsr_set_from_triplets(A, rows, cols, vals)
+```
+
+</Accordion>
+
+<Accordion title="bsr_from_triplets()">
+
+Construct and return a new BSR matrix from COO triplets.
+
+```python
+sparse.bsr_from_triplets(
+    rows_of_blocks: int,
+    cols_of_blocks: int,
+    rows: wp.array,
+    columns: wp.array,
+    values: wp.array = None,
+    prune_numerical_zeros: bool = True,
+) -> BsrMatrix
+```
+
+<ResponseField name="return" type="BsrMatrix">
+  A newly allocated matrix filled from the triplets.
+</ResponseField>
+
+</Accordion>
+
+<Accordion title="bsr_identity()">
+
+Construct a BSR identity matrix.
+
+```python
+sparse.bsr_identity(
+    rows_of_blocks: int,
+    block_type: type,
+    device: wp.DeviceLike = None,
+) -> BsrMatrix
+```
+
+</Accordion>
+
+<Accordion title="bsr_diag()">
+
+Construct a BSR matrix from a diagonal array.
+
+```python
+sparse.bsr_diag(diag: wp.array, device: wp.DeviceLike = None) -> BsrMatrix
+```
+
+<ParamField path="diag" type="wp.array" required>
+  1D array of diagonal block values. For CSR, each element is a scalar; for BSR, each element is a matrix block.
+</ParamField>
+
+</Accordion>
+
+---
+
+## Modifying matrices
+
+<Accordion title="bsr_assign()">
+
+Copy and convert one BSR matrix into another, optionally changing block shape or scalar type.
+
+```python
+sparse.bsr_assign(
+    src: BsrMatrix,
+    dest: BsrMatrix,
+)
+```
+
+The source and destination block dimensions must be compatible (new block dimensions must divide or be multiples of the original).
+
+</Accordion>
+
+<Accordion title="bsr_copy()">
+
+Return a copy of a BSR matrix, optionally with a different block shape or scalar type.
+
+```python
+sparse.bsr_copy(
+    A: BsrMatrix,
+    block_shape: tuple[int, int] = None,
+    scalar_type: type = None,
+) -> BsrMatrix
+```
+
+```python
+# Convert 2x2 BSR to 1x1 (CSR)
+A_csr = sparse.bsr_copy(A_bsr, block_shape=(1, 1))
+
+# Promote to float64
+A_f64 = sparse.bsr_copy(A, scalar_type=wp.float64)
+```
+
+</Accordion>
+
+<Accordion title="bsr_set_zero()">
+
+Zero out a BSR matrix, optionally resizing it.
+
+```python
+sparse.bsr_set_zero(
+    bsr: BsrMatrix,
+    rows_of_blocks: int = None,
+    cols_of_blocks: int = None,
+)
+```
+
+</Accordion>
+
+<Accordion title="bsr_set_transpose()">
+
+Set the destination matrix to the transpose of the source matrix.
+
+```python
+sparse.bsr_set_transpose(src: BsrMatrix, dest: BsrMatrix)
+```
+
+</Accordion>
+
+<Accordion title="bsr_transposed()">
+
+Return a new matrix equal to the transpose.
+
+```python
+sparse.bsr_transposed(A: BsrMatrix) -> BsrMatrix
+```
+
+</Accordion>
+
+<Accordion title="bsr_scale()">
+
+Scale a BSR matrix in-place: `A = alpha * A`.
+
+```python
+sparse.bsr_scale(A: BsrMatrix, alpha: float)
+```
+
+</Accordion>
+
+---
+
+## Matrix operations
+
+`BsrMatrix` supports operator overloading. For fine-grained control over allocations, use the underlying functions.
+
+### Operator overloading
+
+```python
+C = A + B       # matrix addition
+C = A - B       # matrix subtraction
+C = 2.0 * A     # scalar multiplication
+C = A @ B       # matrix-matrix multiplication
+y = A @ x       # matrix-vector multiplication
+AT = A.T        # transpose
+
+# In-place
+A += B
+A -= B
+A *= 2.0
+```
+
+<Accordion title="bsr_mv()">
+
+Generalized matrix-vector multiplication: `z = alpha * A @ x + beta * y`.
+
+```python
+sparse.bsr_mv(
+    A: BsrMatrix,
+    x: wp.array,
+    y: wp.array = None,
+    z: wp.array = None,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    transpose: bool = False,
+) -> wp.array
+```
+
+<ParamField path="A" type="BsrMatrix" required>
+  The sparse matrix.
+</ParamField>
+<ParamField path="x" type="wp.array" required>
+  Input vector.
+</ParamField>
+<ParamField path="z" type="wp.array">
+  Output vector. Allocated if not provided.
+</ParamField>
+<ParamField path="alpha" type="float">
+  Scale factor for `A @ x`.
+</ParamField>
+<ParamField path="beta" type="float">
+  Scale factor for `y` (accumulation term).
+</ParamField>
+
+</Accordion>
+
+<Accordion title="bsr_mm()">
+
+Sparse matrix-matrix multiplication: `C = alpha * A @ B + beta * C`.
+
+```python
+sparse.bsr_mm(
+    A: BsrMatrix,
+    B: BsrMatrix,
+    C: BsrMatrix = None,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    work_arrays: bsr_mm_work_arrays = None,
+) -> BsrMatrix
+```
+
+<ParamField path="work_arrays" type="bsr_mm_work_arrays">
+  Pre-allocated scratch arrays to avoid repeated allocation in loops. Allocate with `bsr_mm_work_arrays()`.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="bsr_axpy()">
+
+Sparse matrix addition (AXPY): `y = alpha * x + beta * y`.
+
+```python
+sparse.bsr_axpy(
+    x: BsrMatrix,
+    y: BsrMatrix = None,
+    alpha: float = 1.0,
+    beta: float = 1.0,
+    work_arrays: bsr_axpy_work_arrays = None,
+) -> BsrMatrix
+```
+
+</Accordion>
+
+---
+
+## Kernel-level utilities
+
+These functions are available inside `@wp.kernel` functions for sparse index arithmetic:
+
+| Function | Description |
+|---|---|
+| `sparse.bsr_row_index(offsets, block)` | Row index of block number `block` |
+| `sparse.bsr_block_index(offsets, row, col)` | Linear block index for block at `(row, col)` |
+
+---
+
+## Complete example
+
+```python
+import warp as wp
+import warp.sparse as sparse
+from warp.optim.linear import cg, preconditioner
+
+wp.init()
+
+N = 128  # grid size
+
+# Build a 1D Laplacian stiffness matrix (CSR)
+rows = wp.empty(3 * N - 2, dtype=int, device="cuda")
+cols = wp.empty(3 * N - 2, dtype=int, device="cuda")
+vals = wp.empty(3 * N - 2, dtype=float, device="cuda")
+
+@wp.kernel
+def build_laplacian(rows: wp.array(dtype=int), cols: wp.array(dtype=int), vals: wp.array(dtype=float)):
+    i = wp.tid()
+    # Diagonal
+    rows[3 * i]     = i;  cols[3 * i]     = i;   vals[3 * i]     = 2.0
+    # Sub-diagonal
+    if i < N - 1:
+        rows[3 * i + 1] = i + 1; cols[3 * i + 1] = i;     vals[3 * i + 1] = -1.0
+        rows[3 * i + 2] = i;     cols[3 * i + 2] = i + 1; vals[3 * i + 2] = -1.0
+
+wp.launch(build_laplacian, dim=N, inputs=[rows, cols, vals], device="cuda")
+
+A = sparse.bsr_zeros(N, N, wp.float32, device="cuda")
+sparse.bsr_set_from_triplets(A, rows, cols, vals)
+
+# Right-hand side
+b = wp.ones(N, dtype=float, device="cuda")
+x = wp.zeros(N, dtype=float, device="cuda")
+
+# Solve with preconditioned CG
+P = preconditioner(A, ptype="diag")
+cg(A, b, x=x, M=P, maxiter=500, tol=1.0e-6)
+
+print("Residual norm:", wp.norm(A @ x - b).numpy())
+```
